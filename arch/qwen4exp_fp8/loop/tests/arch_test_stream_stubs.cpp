@@ -1,4 +1,4 @@
-/* arch_test_stream_stubs.cpp -- QFN-Rad-Looper (docs/LOOP.md): the two device-stream calls the loop's
+/* arch_test_stream_stubs.cpp -- Radiance Looper (docs/LOOP.md): the two device-stream calls the loop's
  * adapter upload makes (loop_declare), for the stock arch_test, whose recording fakes
  * (tests/arch_fakes.h) do not define them. arch_test compiles the qwen4exp plugin's source into
  * itself but never sets an adapter, so the loop is off there and these are never called; they only

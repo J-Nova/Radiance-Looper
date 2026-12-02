@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# loop-separation-check.sh -- QFN-Rad-Looper (docs/LOOP.md) stays separable from stock Radiance.
+# loop-separation-check.sh -- Radiance Looper (docs/LOOP.md) stays separable from stock Radiance.
 #
 # The looped adapter lives in this fork as its own module (arch/qwen4exp_fp8/loop/, plugin/loopk/,
 # arch/common/rad_loop_hook.h) plus small, marked call sites in a few stock files. This script holds
@@ -54,7 +54,7 @@ done
 
 # ---------------------------------------------------------------- (a) the diff
 # Paths the loop owns outright (new files; any content).
-own_re='^(arch/qwen4exp_fp8/loop/|plugin/loopk/|arch/common/rad_loop_hook\.h$|docs/LOOP\.md$|tools/loop-separation-check\.sh$)'
+own_re='^(arch/qwen4exp_fp8/loop/|plugin/loopk/|arch/common/rad_loop_hook\.h$|docs/LOOP\.md$|tools/loop-separation-check\.sh$|\.github/README\.md$)'
 # Stock files the loop may touch with marked lines only.
 stock_files=(
   arch/common/rad_block_gdn_q.h
@@ -77,7 +77,7 @@ fi
 
 fail=0
 bad() { echo "  FAIL $*"; fail=1; }
-echo "== (a) QFN-Rad-Looper separation: $what"
+echo "== (a) Radiance Looper separation: $what"
 printf '  %-48s %6s %6s  %s\n' file added removed kind
 tot_s_a=0; tot_s_r=0; tot_o_a=0; n_files=0
 while IFS=$'\t' read -r a r f; do

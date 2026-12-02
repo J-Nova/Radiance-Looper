@@ -1,4 +1,4 @@
-# QFN-Rad-Looper's tests (docs/LOOP.md), registered from tests/CMakeLists.txt by one marked include, so
+# Radiance Looper's tests (docs/LOOP.md), registered from tests/CMakeLists.txt by one marked include, so
 # they sit in the tests directory and take its tiers (fast / gpu) like every other entry.
 #
 #   loop_graph_test          the looped step on the stock recording fakes (tests/arch_fakes.h):
@@ -14,11 +14,11 @@
 # in the tree; name them at configure (-DLOOP_TEST_ADAPTER=... -DLOOP_TEST_GOLDEN=...) or in the
 # environment of the same names.
 set(LOOP_TEST_ADAPTER "" CACHE FILEPATH
-    "QFN-Rad-Looper tests: ckpt_final.safetensors of the looped adapter (empty: those cases skip)")
+    "Radiance Looper tests: ckpt_final.safetensors of the looped adapter (empty: those cases skip)")
 set(LOOP_TEST_GOLDEN "" CACHE PATH
-    "QFN-Rad-Looper tests: the reference's golden directory (empty: loop_module_test skips)")
+    "Radiance Looper tests: the reference's golden directory (empty: loop_module_test skips)")
 set(LOOP_TEST_STOCK_REF "fe12b49a" CACHE STRING
-    "QFN-Rad-Looper tests: the upstream commit whose qwen4exp the fingerprint test compares with")
+    "Radiance Looper tests: the upstream commit whose qwen4exp the fingerprint test compares with")
 
 set(_loop_dir ${CMAKE_SOURCE_DIR}/arch/qwen4exp_fp8/loop)
 

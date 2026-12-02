@@ -1,5 +1,5 @@
 #!/bin/sh
-# loop_fingerprint.sh STOCK_BIN FORK_BIN OUT_DIR -- QFN-Rad-Looper's "no adapter is the stock program"
+# loop_fingerprint.sh STOCK_BIN FORK_BIN OUT_DIR -- Radiance Looper's "no adapter is the stock program"
 # gate (loop_tests.cmake): the stock v2.4.1 qwen4exp and this tree's, with no adapter and (when
 # LOOP_TEST_ADAPTER names one) with the adapter at one pass, must print the same declared-graph and
 # step-issue hashes at TP1, TP2 and TP4 (loop_graph_test --fingerprint).
