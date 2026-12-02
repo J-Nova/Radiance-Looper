@@ -17,7 +17,7 @@ the `loopk` kernel library, both built and placed in `build/radiance_home` like 
 (`architectures/qwen4exp_fp8.so`, `kernels/loopk.so`).
 
 ```sh
-git clone -b qfn-looper-base1 https://github.com/adamczhang/Radiance-Looper.git && cd Radiance-Looper   # full history: the separation check needs v2.4.1
+git clone -b main https://github.com/adamczhang/Radiance-Looper.git && cd Radiance-Looper   # full history: the separation check needs v2.4.1
 export ROCM_PATH=/opt/rocm                                    # tested with ROCm 10.2, gfx1201 only
 ./build.sh                                                    # build for the attached GPUs + fast tests
 export RADIANCE_HOME=$PWD/build/radiance_home
