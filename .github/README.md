@@ -5,7 +5,7 @@ adapter on [Radiance](https://codeberg.org/StillDeadcode/radiance) 2.4.1, the C+
 with [StillDeadcode's IQR-V4 container](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4) of
 Qwen3.8-Flash-Next. The adapter (268 MB) makes the model run its core layers 16-31 more than once per token
 ("T passes"). The container is not modified, the adapter stays a separate file, and T=1 is exactly the stock model.
-This repository is a branch of Radiance (`qfn-rad-looper`); it is not affiliated with or endorsed by the Radiance
+This repository is a branch of Radiance (`qfn-looper-base1`); it is not affiliated with or endorsed by the Radiance
 authors, alesha-pro or Qwen.
 
 ## What works
@@ -71,7 +71,7 @@ Clone the full history (no `--depth`): the separation check needs the Radiance 2
 ```sh
 git clone https://github.com/adamczhang/Radiance-Looper.git
 cd Radiance-Looper
-git checkout qfn-rad-looper
+git checkout qfn-looper-base1
 ```
 
 ### 3. Configure and build
