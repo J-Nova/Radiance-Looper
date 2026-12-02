@@ -226,6 +226,15 @@ size_t want_shrinks(int T) { return (size_t)(T - 1) * (2 + 16 * 4) + 8 * 4; }
 size_t want_expands(int T) {
     return (size_t)(T - 1) * (1 + 16 + 12 * 3 + 4 * 4 + 16 * 3) + (6 * 3 + 2 * 4 + 8 * 3);
 }
+/* A step of more than kLoopWideRows rows: a stacked output is one lora_expand a run of columns
+ * that read one module (the delta net's in.x: q|k|v and z; the shared gate_up: gate and up; every
+ * other output is one run, and the delta net's narrow a|b keeps its padded expand), and a mixer is
+ * one loop_expand:
+ *   expands  per extra pass: entry 1 + 12 delta nets x (2 + 1 + 1) + 4 attentions x 4 +
+ *            16 x (router 1 + shared gate_up 2 + shared down 1); coda: 6 x 4 + 2 x 4 + 8 x 4 */
+size_t want_wide_expands(int T) {
+    return (size_t)(T - 1) * (1 + 12 * 4 + 4 * 4 + 16 * 4) + (6 * 4 + 2 * 4 + 8 * 4);
+}
 /* The same step at up to Loop::fused_rows rows, in loopk's one-launch forms:
  *   loop_lora_site  per extra pass: 16 layers x (in, out, router, down); coda: 8 x 4
  *   loop_expand     per extra pass: 16 mixers + 16 shared gate_up; coda: 8 shared gate_up
@@ -241,15 +250,18 @@ size_t want_applies(int T) { return (size_t)(T - 1) * (16 + 16) + 8; }
 TEST(the_looped_step_lints_clean_and_issues_the_adapter_at_one_two_and_four_ranks) {
     if (!have_adapter()) SKIP("no adapter (LOOP_TEST_ADAPTER)");
     Q4 q;
-    /* `pairs`: RADIANCE_LOOP_FUSED_ROWS=0, libr4d's shrink / expand pair at every height. */
-    for (int pairs : { 0, 1 })
+    /* `pairs` 1: RADIANCE_LOOP_FUSED_ROWS=0, libr4d's shrink / expand pair at every height.
+     * `pairs` 2: RADIANCE_LOOP_PREFILL=0, a wide step without its own forms. */
+    for (int pairs : { 0, 1, 2 })
     for (int T : { 2, 3 })
         for (int world : { 1, 2, 4 })
             for (int rank = 0; rank < world; ++rank) {
                 if (pairs && (T != 2 || world != 2)) continue;
                 Env env(kAdapter, T);
-                if (pairs) setenv("RADIANCE_LOOP_FUSED_ROWS", "0", 1);
+                if (pairs == 1) setenv("RADIANCE_LOOP_FUSED_ROWS", "0", 1);
                 else unsetenv("RADIANCE_LOOP_FUSED_ROWS");
+                if (pairs == 2) setenv("RADIANCE_LOOP_PREFILL", "0", 1);
+                else unsetenv("RADIANCE_LOOP_PREFILL");
                 RadBuilder b;
                 iqr_like(&b);
                 RadBuildCtx ctx = q4_ctx(rank, world);
@@ -281,8 +293,11 @@ TEST(the_looped_step_lints_clean_and_issues_the_adapter_at_one_two_and_four_rank
                     int64_t rows = 0;
                     for (int n : s.dq) rows += n;
                     for (int n : s.pq) rows += n;
-                    const bool few = pairs == 0 && rows <= m.loop.fused_rows;
-                    CHECK_EQ(m.loop.fused_rows, pairs ? 0 : 64);
+                    const bool few = pairs != 1 && rows <= m.loop.fused_rows;
+                    const bool wide = pairs != 2 && rows > qwen4exp_fp8::kLoopWideRows;
+                    CHECK_EQ(m.loop.fused_rows, pairs == 1 ? 0 : 64);
+                    CHECK_EQ(m.loop.wide, pairs != 2);
+                    CHECK_EQ(m.loop.wide_mix, pairs != 2);
                     if (few) {
                         CHECK_EQ(count_issues(b, c, "loop_lora_site"), want_sites(T) - az2);
                         CHECK_EQ(count_issues(b, c, "loop_expand"), want_applies(T));
@@ -297,6 +312,31 @@ TEST(the_looped_step_lints_clean_and_issues_the_adapter_at_one_two_and_four_rank
                                 all += count_issues(b, c, n);
                             CHECK_EQ(all, (size_t)141);
                         }
+                    } else if (wide) {
+                        const size_t azx = azero ? (size_t)(T - 1) * 4 * 4 + 2 * 4 : 0;
+                        CHECK_EQ(count_issues(b, c, "lora_shrink"), want_shrinks(T) - az2);
+                        CHECK_EQ(count_issues(b, c, "lora_expand"), want_wide_expands(T) - azx);
+                        CHECK_EQ(count_issues(b, c, "loop_lora_site"), (size_t)0);
+                        CHECK_EQ(count_issues(b, c, "loop_expand"), (size_t)(T - 1) * 16);
+                        CHECK_EQ(count_issues(b, c, "loop_scale_cols"), (size_t)1);
+                        /* Only the delta nets' a|b still reads a stacked rank: every other
+                         * expand takes one module's 16 columns of t (the entry's reads its own
+                         * buffer whole). */
+                        size_t stacked = 0;
+                        for (const RecIssue& is : c.issues)
+                            if (const RecOp* o = b.op_of(is.op); o && o->op == "lora_expand") {
+                                stacked += is.opd[0].cols != 0 && is.opd[0].cols != 16;
+                                /* A run narrows its output's columns only where the buffer is
+                                 * [rows, columns] (a column view keeps the last dimension's
+                                 * stride); a run that is the whole row is a row slice. */
+                                const RadOperand& y = is.opd[4];
+                                if (y.kind == RAD_OPK_BUF && y.cols > 0) {
+                                    const RadBufDecl& d = b.bufs[(size_t)y.handle - 1].d;
+                                    CHECK_EQ((int)d.rank, 2);
+                                    CHECK(y.cols < d.shape[1]);
+                                }
+                            }
+                        CHECK_EQ(stacked, (size_t)(T - 1) * 12 + 6);
                     } else {
                         const size_t sh = want_shrinks(T) - az2;
                         const size_t ex = want_expands(T) - (azero ? (size_t)(T - 1) * 4 * 4 + 2 * 4 : 0);
@@ -328,6 +368,7 @@ TEST(the_looped_step_lints_clean_and_issues_the_adapter_at_one_two_and_four_rank
                     if (::radtest::failures() != 0) return;
                 }
                 unsetenv("RADIANCE_LOOP_FUSED_ROWS");
+                unsetenv("RADIANCE_LOOP_PREFILL");
             }
     CHECK(true);
 }
