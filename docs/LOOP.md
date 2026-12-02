@@ -12,7 +12,7 @@ op for op (`loop_graph_fingerprint`).
 
 ## Build
 
-One clone, one standard Radiance build. The loop is part of the `qwen4exp_fp8` plugin and its two kernels are
+One clone, one standard Radiance build. The loop is part of the `qwen4exp_fp8` plugin and its kernels are
 the `loopk` kernel library, both built and placed in `build/radiance_home` like every other plugin.
 
 ## Run
@@ -25,6 +25,7 @@ Settings are environment variables of the server process (no YAML key reaches a 
 | `RADIANCE_LOOP_PASSES` | T, 1..8, default 2. T = 1 loads nothing (the stock model). Only 1..3 are checked against the reference. |
 | `RADIANCE_LOOP_CVEC` | `all` (default): a control vector's projection follows every pass's feed-forward write, as Strata does. `pass0`: pass 0 only. |
 | `RADIANCE_LOOP_TMAX` | The slot cap `t_max` (unset: none, vLLM's rule; 3: Strata's). Matters only for T >= 4. |
+| `RADIANCE_LOOP_FUSED_ROWS` | The tallest step (in rows) whose LoRA sites and mixers take `loopk`'s one-launch forms (`loop_lora_site`, `loop_expand`). Default 64. `0`: libr4d's `lora_shrink` / `lora_expand` pair at every height (the form every wider step takes). The two forms agree within one bf16 unit in the last place. |
 | `RADIANCE_LOOP_ABLATE` | Debugging, timing only (**the output is wrong**): a comma list of `lora` (the blocks' hooks issue nothing), `fuse` (with `lora`: pass and coda layers keep the fused router and shared gate_up), `mix` (no mixers). What a step loses with each is that part's cost. The server prints a warning line. |
 | `RADIANCE_LOOP_DUMP`, `RADIANCE_LOOP_DUMP_STEPS` | Debugging: dump the loop's junctions and LoRA sites of the first steps (raw bf16) to a directory. Slow; off unless set. |
 
@@ -77,7 +78,7 @@ The vector is Radiance's shipped `data/vectors/qwen4exp-control-vector.{gguf,jso
 |---|---|
 | `arch/qwen4exp_fp8/loop/` | The loop module: adapter reader and folds (`loop_adapter.*`), types (`loop_qwen4exp.h`), declare, hooks and the step's layer walk (`loop_qwen4exp.inc.h`) |
 | `arch/qwen4exp_fp8/loop/tests/` | `loop_graph_test` (CPU, fakes), `loop_graph_fingerprint` (no adapter == stock v2.4.1), `loop_module_test` (card), registered by `loop_tests.cmake` |
-| `plugin/loopk/` | The kernel library: `loop_entry_pre`, `loop_scale_cols` (gfx12 device rows, host reference rows) |
+| `plugin/loopk/` | The kernel library: `loop_entry_pre`, `loop_scale_cols`, `loop_lora_site`, `loop_expand` (gfx12 device rows, host reference rows that give the same bytes) |
 | `arch/common/rad_loop_hook.h` | The hook type the shared blocks carry |
 | `tools/loop-separation-check.sh` | Keeps all of the above separable from stock Radiance (below) |
 

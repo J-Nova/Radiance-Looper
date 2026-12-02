@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -201,6 +202,10 @@ int launch(const RadKernelInfo* k, std::vector<RadTensor> t, std::vector<RadPara
 
 const RadKernelInfo *k_entry = nullptr, *k_scale = nullptr, *k_entry_ref = nullptr, *k_scale_ref = nullptr;
 const RadKernelInfo *k_shrink = nullptr, *k_expand = nullptr, *k_shrink_s = nullptr, *k_expand_s = nullptr;
+const RadKernelInfo *k_site = nullptr, *k_apply = nullptr, *k_site_ref = nullptr, *k_apply_ref = nullptr;
+/* The cases below run twice: over libr4d's shrink / expand pair (a wide step's form) and, with
+ * this set, over loopk's one-launch forms (a decode step's). */
+bool g_fused = false;
 Dev g_slot0, g_ones;
 
 /* t[M, R] (pitch t_ld) = x[M, K] (pitch x_ld) @ A[R, K]^T */
@@ -219,6 +224,35 @@ int expand(const RadKernelInfo* k, void* t, int64_t t_ld, int64_t M, int64_t R, 
                        mat(B.p, RAD_BF16, N, R), vec(scale, RAD_F32, N),
                        mat(y, ydt, M, N, y_ld) },
                   { RAD_INT("M", M), RAD_INT("N", N), RAD_INT("R", R), RAD_INT("S", 1),
+                    RAD_STR("dtype", ydt == RAD_F32 ? "f32" : "bf16") });
+}
+
+/* loop_lora_site: t = x @ A^T, then y_i += t @ B_i^T for the given outputs (scale: output 0's). */
+struct SiteOut { void* B; int64_t N; void* y; int64_t y_ld; void* seg = nullptr; int64_t r = 0; };
+int site(const RadKernelInfo* k, void* x, int64_t x_ld, int64_t M, int64_t K, void* A, int64_t R,
+         const std::vector<SiteOut>& outs, void* scale, void* t, int64_t t_ld, uint32_t ydt) {
+    RadTensor none{};
+    std::vector<RadTensor> v = { mat(x, RAD_BF16, M, K, x_ld), mat(A, RAD_BF16, R, K) };
+    for (size_t i = 0; i < 3; ++i) {
+        if (i < outs.size()) {
+            v.push_back(mat(outs[i].B, RAD_BF16, outs[i].N, outs[i].seg ? outs[i].r : R));
+            v.push_back(mat(outs[i].y, ydt, M, outs[i].N, outs[i].y_ld));
+        } else { v.push_back(none); v.push_back(none); }
+    }
+    v.push_back(scale ? vec(scale, RAD_F32, outs[0].N) : none);
+    v.push_back(t ? mat(t, RAD_F32, M, R, t_ld) : none);
+    for (size_t i = 0; i < 3; ++i)
+        v.push_back(i < outs.size() && outs[i].seg ? vec(outs[i].seg, RAD_I32, 8) : none);
+    return launch(k, v, { RAD_INT("M", M), RAD_INT("K", K), RAD_INT("R", R),
+                          RAD_STR("dtype", ydt == RAD_F32 ? "f32" : "bf16") });
+}
+/* loop_expand: y = y * k1 + g * (t @ B^T) */
+int apply(const RadKernelInfo* k, void* t, int64_t t_ld, int64_t M, int64_t R, void* B, int64_t N,
+          void* g, void* k1, void* y, uint32_t ydt, int64_t y_ld = 0) {
+    RadTensor none{};
+    return launch(k, { mat(t, RAD_F32, M, R, t_ld), mat(B, RAD_BF16, N, R), mat(y, ydt, M, N, y_ld),
+                       g ? vec(g, RAD_F32, N) : none, k1 ? vec(k1, RAD_F32, N) : none },
+                  { RAD_INT("M", M), RAD_INT("N", N), RAD_INT("R", R),
                     RAD_STR("dtype", ydt == RAD_F32 ? "f32" : "bf16") });
 }
 
@@ -321,6 +355,190 @@ void test_kernels() {
     }
 }
 
+/* loopk's one-launch site and expand: the device rows against the host rows, byte for byte, over
+ * the shapes the plugin issues (and odd ones), then against libr4d's pair within a bf16 ulp, and a
+ * timing of the two forms (informative). */
+void test_site_kernels() {
+    printf("== loopk loop_lora_site / loop_expand: device rows vs host rows, and vs libr4d's pair\n");
+    struct Shape { int64_t K, R, N[3]; int n_out; bool scale, t_out; };
+    const Shape shapes[] = {
+        { 2560, 64, { 8192, 48, 0 }, 2, false, false },       /* delta net in */
+        { 2560, 48, { 6144, 256, 256 }, 3, false, false },    /* attention in */
+        { 3072, 16, { 2560, 0, 0 }, 1, false, false },        /* an out projection */
+        { 2560, 48, { 512, 0, 0 }, 1, false, true },          /* the router, t kept */
+        { 384, 16, { 2560, 0, 0 }, 1, false, false },         /* shared down, rank 0 */
+        { 250, 16, { 2560, 0, 0 }, 1, false, false },         /* a K that is no multiple of S */
+        { 20480, 128, { 10240, 0, 0 }, 1, true, false },      /* the workspace entry */
+        { 37, 5, { 1031, 3, 0 }, 2, true, true },             /* odd everything */
+    };
+    for (const Shape& sh : shapes)
+        for (int64_t M : { (int64_t)1, (int64_t)5, (int64_t)33 }) {
+            const int64_t x_ld = sh.K + 3, t_ld = sh.R + 5;
+            std::vector<uint16_t> x((size_t)(M * x_ld)), A((size_t)(sh.R * sh.K));
+            for (auto& v : x) v = rad_f32_to_bf16(rnd_normal(1.0f));
+            for (auto& v : A) v = rad_f32_to_bf16(rnd_normal(0.05f));
+            std::vector<std::vector<uint16_t>> Bs, ys;
+            std::vector<float> sc((size_t)sh.N[0]);
+            for (auto& v : sc) v = rnd_normal(0.5f);
+            for (int o = 0; o < sh.n_out; ++o) {
+                Bs.emplace_back((size_t)(sh.N[o] * sh.R));
+                ys.emplace_back((size_t)(M * (sh.N[o] + 1)));
+                for (auto& v : Bs.back()) v = rad_f32_to_bf16(rnd_normal(0.05f));
+                for (auto& v : ys.back()) v = rad_f32_to_bf16(rnd_normal(1.0f));
+            }
+            for (uint32_t ydt : { (uint32_t)RAD_BF16, (uint32_t)RAD_F32 }) {
+                Dev dx, dA, dsc, dt;
+                dx.up(x); dA.up(A); dsc.up(sc);
+                dt.alloc(M * t_ld * 4); dt.zero();
+                std::vector<std::unique_ptr<Dev>> dB, dy;
+                std::vector<std::vector<uint16_t>> hy = ys;
+                std::vector<std::vector<float>> hyf, yf0;
+                std::vector<SiteOut> od, oh;
+                for (int o = 0; o < sh.n_out; ++o) {
+                    dB.push_back(std::make_unique<Dev>()); dB.back()->up(Bs[(size_t)o]);
+                    dy.push_back(std::make_unique<Dev>());
+                    hyf.push_back(from_bf(ys[(size_t)o]));
+                    if (ydt == RAD_F32) dy.back()->up(hyf.back()); else dy.back()->up(ys[(size_t)o]);
+                    od.push_back({ dB.back()->p, sh.N[o], dy.back()->p, sh.N[o] + 1 });
+                }
+                yf0 = hyf;
+                for (int o = 0; o < sh.n_out; ++o)
+                    oh.push_back({ Bs[(size_t)o].data(), sh.N[o],
+                                   ydt == RAD_F32 ? (void*)hyf[(size_t)o].data() : (void*)hy[(size_t)o].data(),
+                                   sh.N[o] + 1 });
+                /* a stacked site's output 0: [N, 16] and a table over three runs of its columns
+                 * (the first 16 columns of the padded B's storage serve as the rows) */
+                std::vector<int32_t> seg = { (int32_t)(sh.N[0] / 3), (int32_t)(sh.N[0] / 2), (int32_t)sh.N[0],
+                                             (int32_t)sh.N[0], (int32_t)(sh.R - 16), 0, 16, 16 };
+                Dev dseg;
+                dseg.up(seg);
+                const bool segd = sh.R >= 48 && sh.N[0] * 16 <= (int64_t)Bs[0].size();
+                if (segd) {
+                    od[0].seg = dseg.p; od[0].r = 16;
+                    oh[0].seg = seg.data(); oh[0].r = 16;
+                }
+                std::vector<float> ht((size_t)(M * t_ld), 0.0f);
+                site(k_site, dx.p, x_ld, M, sh.K, dA.p, sh.R, od, sh.scale ? dsc.p : nullptr,
+                     sh.t_out ? dt.p : nullptr, t_ld, ydt);
+                site(k_site_ref, x.data(), x_ld, M, sh.K, A.data(), sh.R, oh, sh.scale ? sc.data() : nullptr,
+                     sh.t_out ? ht.data() : nullptr, t_ld, ydt);
+                size_t nd = 0;
+                for (int o = 0; o < sh.n_out; ++o) {
+                    if (ydt == RAD_F32) {
+                        const std::vector<float> g = dy[(size_t)o]->down<float>();
+                        nd += std::memcmp(g.data(), hyf[(size_t)o].data(), g.size() * 4) != 0;
+                    } else {
+                        const std::vector<uint16_t> g = dy[(size_t)o]->down<uint16_t>();
+                        nd += std::memcmp(g.data(), hy[(size_t)o].data(), g.size() * 2) != 0;
+                    }
+                }
+                const std::vector<float> gt = dt.down<float>();
+                const size_t ndt = std::memcmp(gt.data(), ht.data(), gt.size() * 4) != 0;
+                char tag[160];
+                std::snprintf(tag, sizeof tag, "loop_lora_site K %lld R %lld N %lld M %lld %s device == host",
+                              (long long)sh.K, (long long)sh.R, (long long)sh.N[0], (long long)M,
+                              ydt == RAD_F32 ? "f32" : "bf16");
+                bound(tag, (double)(nd + ndt), 0);
+                /* loop_expand from the host's t (the mixer's form: g and k1), device vs host */
+                if (sh.t_out || sh.scale) {
+                    std::vector<float> tt((size_t)(M * t_ld));
+                    for (auto& v : tt) v = rnd_normal(1.0f);
+                    std::vector<float> k1v((size_t)sh.N[0]);
+                    for (auto& v : k1v) v = 1.0f + rnd_normal(0.05f);
+                    Dev dtt, dk1, dyy;
+                    dtt.up(tt); dk1.up(k1v);
+                    std::vector<uint16_t> y0 = ys[0];
+                    std::vector<float> y0f = yf0[0];
+                    if (ydt == RAD_F32) dyy.up(y0f); else dyy.up(y0);
+                    apply(k_apply, dtt.p, t_ld, M, sh.R, dB[0]->p, sh.N[0], dsc.p, dk1.p, dyy.p, ydt, sh.N[0] + 1);
+                    apply(k_apply_ref, tt.data(), t_ld, M, sh.R, Bs[0].data(), sh.N[0], sc.data(), k1v.data(),
+                          ydt == RAD_F32 ? (void*)y0f.data() : (void*)y0.data(), ydt, sh.N[0] + 1);
+                    size_t na = 0;
+                    if (ydt == RAD_F32) { const auto g = dyy.down<float>(); na = std::memcmp(g.data(), y0f.data(), g.size() * 4) != 0; }
+                    else { const auto g = dyy.down<uint16_t>(); na = std::memcmp(g.data(), y0.data(), g.size() * 2) != 0; }
+                    std::snprintf(tag, sizeof tag, "loop_expand N %lld R %lld M %lld %s device == host",
+                                  (long long)sh.N[0], (long long)sh.R, (long long)M, ydt == RAD_F32 ? "f32" : "bf16");
+                    bound(tag, (double)na, 0);
+                }
+            }
+        }
+    /* Against libr4d's pair, and the time of each form for a decode step's rows (informative:
+     * launches back to back on one stream, so a launch's own cost is in both). `rc`: the site's
+     * output as the plugin gives a stacked one, [N, rc] and a table. */
+    struct Tm { const char* name; int64_t K, R, N, rc; bool mixer; };
+    const Tm tms[] = { { "delta net in.x", 2560, 64, 8192, 16, false }, { "attention q|gate", 2560, 48, 6144, 16, false },
+                       { "out projection", 3072, 16, 2560, 0, false }, { "router", 2560, 48, 512, 16, false },
+                       { "shared down", 384, 16, 2560, 0, false }, { "mixer", 0, 128, 10240, 0, true },
+                       { "shared gate_up", 0, 48, 768, 0, true } };
+    for (const Tm& tm : tms)
+        for (int64_t M : { (int64_t)4, (int64_t)32, (int64_t)64 }) {
+            const int64_t K = tm.K > 0 ? tm.K : 16;
+            std::vector<uint16_t> x((size_t)(M * K)), A((size_t)(tm.R * K)), Bm((size_t)(tm.N * tm.R), 0);
+            std::vector<uint16_t> y((size_t)(M * tm.N)), Bc;
+            std::vector<float> tin((size_t)(M * tm.R)), gv((size_t)tm.N), kv((size_t)tm.N);
+            std::vector<int32_t> seg(8, 0);
+            for (auto& v : x) v = rad_f32_to_bf16(rnd_normal(1.0f));
+            for (auto& v : A) v = rad_f32_to_bf16(rnd_normal(0.02f));
+            for (auto& v : y) v = rad_f32_to_bf16(rnd_normal(1.0f));
+            for (auto& v : tin) v = rnd_normal(1.0f);
+            for (auto& v : gv) v = rnd_normal(0.3f);
+            for (auto& v : kv) v = 1.0f + rnd_normal(0.05f);
+            if (tm.rc) {
+                /* two runs of columns, the second reading t's last rc columns */
+                Bc.resize((size_t)(tm.N * tm.rc));
+                for (auto& v : Bc) v = rad_f32_to_bf16(rnd_normal(0.02f));
+                const int64_t cut = tm.N / 2, j1 = tm.R - tm.rc;
+                seg = { (int32_t)cut, (int32_t)tm.N, (int32_t)tm.N, (int32_t)tm.N, 0, (int32_t)j1, (int32_t)j1, (int32_t)j1 };
+                for (int64_t n = 0; n < tm.N; ++n)
+                    for (int64_t j = 0; j < tm.rc; ++j)
+                        Bm[(size_t)(n * tm.R + (n < cut ? 0 : j1) + j)] = Bc[(size_t)(n * tm.rc + j)];
+            } else {
+                for (auto& v : Bm) v = rad_f32_to_bf16(rnd_normal(0.02f));
+            }
+            Dev dx, dA, dB, dBc, dseg, dt, dy1, dy2, dg, dk;
+            dx.up(x); dA.up(A); dB.up(Bm); dy1.up(y); dy2.up(y); dseg.up(seg); dg.up(gv); dk.up(kv);
+            if (tm.rc) dBc.up(Bc);
+            if (tm.mixer) dt.up(tin); else dt.alloc(M * tm.R * 4);
+            const bool mix = tm.mixer && tm.R == 128;
+            auto run = [&](bool one) {
+                if (tm.mixer && one) {
+                    apply(k_apply, dt.p, tm.R, M, tm.R, dB.p, tm.N, mix ? dg.p : nullptr, mix ? dk.p : nullptr, dy2.p, RAD_BF16);
+                } else if (tm.mixer) {
+                    if (mix)
+                        launch(k_scale, { mat(dy1.p, RAD_BF16, M, tm.N), vec(dk.p, RAD_F32, tm.N), mat(dy1.p, RAD_BF16, M, tm.N) },
+                               { RAD_INT("M", M), RAD_INT("n", tm.N), RAD_STR("dtype", "bf16") });
+                    expand(k_expand, dt.p, tm.R, M, tm.R, dB, tm.N, mix ? dg.p : g_ones.p, dy1.p, RAD_BF16);
+                } else if (one) {
+                    site(k_site, dx.p, K, M, K, dA.p, tm.R,
+                         { tm.rc ? SiteOut{ dBc.p, tm.N, dy2.p, tm.N, dseg.p, tm.rc } : SiteOut{ dB.p, tm.N, dy2.p, tm.N } },
+                         nullptr, nullptr, 0, RAD_BF16);
+                } else {
+                    shrink(k_shrink, dx.p, K, M, K, dA, tm.R, dt.p, tm.R);
+                    expand(k_expand, dt.p, tm.R, M, tm.R, dB, tm.N, g_ones.p, dy1.p, RAD_BF16);
+                }
+            };
+            run(false); run(true);
+            const std::vector<float> a = from_bf(dy1.down<uint16_t>()), b2 = from_bf(dy2.down<uint16_t>());
+            const Err e = err(b2, a, M);
+            const int reps = 200;
+            auto time_us = [&](bool one) {
+                rad_stream_sync(g_s);
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < reps; ++i) run(one);
+                rad_stream_sync(g_s);
+                return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
+            };
+            const double tp = time_us(false), tf = time_us(true);
+            printf("  %-16s M %-2lld: one launch vs libr4d: max rel(row) %.3g, %zu of %zu differ; %.1f us "
+                   "(libr4d %.1f us)\n", tm.name, (long long)M, e.rel, e.n_diff, a.size(), tf, tp);
+            char tag[120];
+            std::snprintf(tag, sizeof tag, "one launch vs libr4d, %s M %lld, row-relative", tm.name, (long long)M);
+            /* The mixer rounds once where the pair rounds twice; a site's t is summed in another
+             * order. Either is within a bf16 ulp of the row's largest value. */
+            bound(tag, e.rel, 1.0 / 128.0);
+        }
+}
+
 struct Ctx {
     std::shared_ptr<const loopq::Adapter> ad;
     std::string gold;
@@ -344,8 +562,11 @@ void pass_enter(Ctx& c, int T, int p, Dev& anchor, Dev& h, Dev& cat, Dev& tent, 
                       vec(dgs.p, RAD_F32, D), mat(cat.p, RAD_BF16, M, 2 * D), mat(h.p, RAD_BF16, M, D) },
            { RAD_INT("M", M), RAD_INT("n", D / 4), RAD_INT("hc", 4), RAD_F64("eps", 1e-6),
              RAD_STR("dtype", "bf16") });
-    shrink(k_shrink, cat.p, 2 * D, M, 2 * D, c.ent_A, c.eh.R, tent.p, c.eh.R);
-    expand(k_expand, tent.p, c.eh.R, M, c.eh.R, c.ent_B, D, dgm.p, h.p, RAD_BF16);
+    /* the entry's LoRA is libr4d's pair at every height */
+    {
+        shrink(k_shrink, cat.p, 2 * D, M, 2 * D, c.ent_A, c.eh.R, tent.p, c.eh.R);
+        expand(k_expand, tent.p, c.eh.R, M, c.eh.R, c.ent_B, D, dgm.p, h.p, RAD_BF16);
+    }
     /* the mixers' shrink reads cat's first half as a column view (pitch 2D) */
     shrink(k_shrink, cat.p, 2 * D, M, D, c.mix_A, c.mh.n * c.mh.R, zmix.p, c.mh.n * c.mh.R);
     rad_stream_sync(g_s);       /* dgs / dgm are freed on return */
@@ -356,10 +577,15 @@ void mix(Ctx& c, int T, int p, int i, Dev& h, Dev& zmix) {
     loopq::mixer_pass(*c.ad, i, T, p, &g, &k1);
     Dev dg, dk;
     dg.up(g); dk.up(k1);
-    launch(k_scale, { mat(h.p, RAD_BF16, M, D), vec(dk.p, RAD_F32, D), mat(h.p, RAD_BF16, M, D) },
-           { RAD_INT("M", M), RAD_INT("n", D), RAD_STR("dtype", "bf16") });
-    expand(k_expand, (float*)zmix.p + (int64_t)i * R, c.mh.n * R, M, R, *c.mix_B[(size_t)i], D,
-           dg.p, h.p, RAD_BF16);
+    if (g_fused) {
+        apply(k_apply, (float*)zmix.p + (int64_t)i * R, c.mh.n * R, M, R, c.mix_B[(size_t)i]->p, D,
+              dg.p, dk.p, h.p, RAD_BF16);
+    } else {
+        launch(k_scale, { mat(h.p, RAD_BF16, M, D), vec(dk.p, RAD_F32, D), mat(h.p, RAD_BF16, M, D) },
+               { RAD_INT("M", M), RAD_INT("n", D), RAD_STR("dtype", "bf16") });
+        expand(k_expand, (float*)zmix.p + (int64_t)i * R, c.mh.n * R, M, R, *c.mix_B[(size_t)i], D,
+               dg.p, h.p, RAD_BF16);
+    }
     rad_stream_sync(g_s);
 }
 
@@ -467,8 +693,13 @@ std::vector<float> run_plain(const loopq::LoraPair& lp, const std::vector<uint16
     dt.alloc(M * lp.r * 4);
     dy.alloc(M * lp.out * (ydt == RAD_F32 ? 4 : 2));
     dy.zero();
-    shrink(ks, dx.p, lp.in, M, lp.in, dA, lp.r, dt.p, lp.r);
-    expand(ke, dt.p, lp.r, M, lp.r, dB, lp.out, g_ones.p, dy.p, ydt);
+    if (g_fused && ks == k_shrink) {
+        site(k_site, dx.p, lp.in, M, lp.in, dA.p, lp.r, { { dB.p, lp.out, dy.p, lp.out } }, nullptr,
+             nullptr, 0, ydt);
+    } else {
+        shrink(ks, dx.p, lp.in, M, lp.in, dA, lp.r, dt.p, lp.r);
+        expand(ke, dt.p, lp.r, M, lp.r, dB, lp.out, g_ones.p, dy.p, ydt);
+    }
     if (ydt == RAD_F32) return dy.down<float>();
     return from_bf(dy.down<uint16_t>());
 }
@@ -578,8 +809,41 @@ void test_sites(Ctx& c) {
         Dev& y = y_acc ? *y_acc : dy;
         if (!y.p) { y.alloc(M * N * 4); y.zero(); }
         /* the rank's input columns as a view of the full-width x */
-        shrink(k_shrink, (uint16_t*)dx.p + cols.lo, x_ld, M, K, dA, R, dt.p, 64);
-        expand(k_expand, dt.p, 64, M, R, dB, N, g_ones.p, y.p, RAD_F32);
+        if (g_fused) {
+            /* the feed-forward's two-hook form where the site is one: t kept, then loop_expand */
+            if (pieces.size() == 2 && R == 3 * r && N < 2000) {
+                Dev dl;
+                dl.alloc(M * 512 * 4); dl.zero();
+                std::vector<uint16_t> bz((size_t)(512 * R), 0);
+                Dev dbz;
+                dbz.up(bz);
+                site(k_site, (uint16_t*)dx.p + cols.lo, x_ld, M, K, dA.p, R, { { dbz.p, 512, dl.p, 512 } },
+                     nullptr, dt.p, 64, RAD_F32);
+                apply(k_apply, dt.p, 64, M, R, dB.p, N, nullptr, nullptr, y.p, RAD_F32);
+            } else if (R != r && pieces.size() <= 4) {
+                /* as the plugin issues a stacked site: B without the padding and the table */
+                std::vector<loopq::BPiece> flat = pieces;
+                std::vector<int32_t> seg(8, 0);
+                int64_t end = 0;
+                for (size_t q = 0; q < flat.size(); ++q) {
+                    flat[q].j0 = 0;
+                    end += pieces[q].rows.n();
+                    seg[q] = (int32_t)end; seg[4 + q] = (int32_t)pieces[q].j0;
+                }
+                for (size_t q = flat.size(); q < 4; ++q) { seg[q] = seg[q - 1]; seg[4 + q] = seg[4 + q - 1]; }
+                Dev dBc, dseg;
+                dBc.up(loopq::stack_b(flat, r)); dseg.up(seg);
+                site(k_site, (uint16_t*)dx.p + cols.lo, x_ld, M, K, dA.p, R,
+                     { { dBc.p, N, y.p, N, dseg.p, r } }, nullptr, nullptr, 0, RAD_F32);
+                rad_stream_sync(g_s);
+            } else {
+                site(k_site, (uint16_t*)dx.p + cols.lo, x_ld, M, K, dA.p, R, { { dB.p, N, y.p, N } },
+                     nullptr, nullptr, 0, RAD_F32);
+            }
+        } else {
+            shrink(k_shrink, (uint16_t*)dx.p + cols.lo, x_ld, M, K, dA, R, dt.p, 64);
+            expand(k_expand, dt.p, 64, M, R, dB, N, g_ones.p, y.p, RAD_F32);
+        }
         return y.down<float>();
     };
     auto cmp_cols = [&](const char* what, const std::vector<float>& y, int64_t N, int64_t col0,
@@ -705,12 +969,16 @@ int main(int argc, char** argv) {
     k_scale = loopk.row("loopk_scale_cols");
     k_entry_ref = loopk.row("ref_loopk_entry_pre");
     k_scale_ref = loopk.row("ref_loopk_scale_cols");
+    k_site = loopk.row("loopk_lora_site");
+    k_apply = loopk.row("loopk_expand");
+    k_site_ref = loopk.row("ref_loopk_lora_site");
+    k_apply_ref = loopk.row("ref_loopk_expand");
     k_shrink = r4d.row("lora_shrink_wmma");
     k_expand = r4d.row("lora_expand_tiled");
     k_shrink_s = r4d.row("lora_shrink_scalar");
     k_expand_s = r4d.row("lora_expand_scalar");
     if (!k_entry || !k_scale || !k_entry_ref || !k_scale_ref || !k_shrink || !k_expand || !k_shrink_s ||
-        !k_expand_s) {
+        !k_expand_s || !k_site || !k_apply || !k_site_ref || !k_apply_ref) {
         printf("a kernel row is missing\n");
         return 1;
     }
@@ -720,6 +988,7 @@ int main(int argc, char** argv) {
     g_ones.up(std::vector<float>(16384, 1.0f));
 
     test_kernels();
+    test_site_kernels();
 
     c.D = c.ad->wide();
     c.eh = loopq::entry_static(*c.ad);
@@ -736,11 +1005,16 @@ int main(int argc, char** argv) {
     c.M = an.dim(0);
     c.anchor = to_bf(an.v); c.m_prev = to_bf(mp.v); c.x = to_bf(xx.v);
 
-    test_entry(c);
-    test_mixer(c);
-    test_glue(c);
-    test_lora(c);
-    test_sites(c);
+    for (bool fused : { false, true }) {
+        g_fused = fused;
+        printf("==== %s\n", fused ? "loopk's one-launch forms (a decode step's)"
+                                  : "libr4d's shrink / expand pair (a wide step's)");
+        test_entry(c);
+        test_mixer(c);
+        test_glue(c);
+        test_lora(c);
+        test_sites(c);
+    }
 
     rad_stream_sync(g_s);
     printf("%d bound(s) checked, %d failed\n", g_checks, g_fail);

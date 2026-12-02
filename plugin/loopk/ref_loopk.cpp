@@ -1,6 +1,7 @@
 /* plugin/loopk/ref_loopk.cpp -- the host reference rows: the device rows' arithmetic in the same
  * order (a sum of squares is taken as 256 strided partials combined pairwise, as loopk.hip's
- * block does), so the two agree bit for bit. Compiled with -ffp-contract=off. */
+ * block does; a LoRA site's shrink as its S ordered partials a t[j] combined pairwise, its expand
+ * as one ordered sum a value), so the two agree bit for bit. Compiled with -ffp-contract=off. */
 #include "loopk.h"
 
 #include <cmath>
@@ -76,4 +77,75 @@ int loopk_ref_scale_cols(const RadArgs* a, RadStream) {
         }
     }
     return RAD_OK;
+}
+
+namespace {
+
+/* loopk.hip's site and expand kernels, a row at a time. */
+int ref_site(const LoopkSiteCall& c) {
+    std::vector<float> tv((size_t)c.R), part((size_t)(c.R * c.S));
+    for (int64_t m = 0; m < c.M; ++m) {
+        if (c.x) {
+            const uint16_t* xr = c.x + m * c.x_ld;
+            for (int64_t j = 0; j < c.R; ++j) {
+                const uint16_t* a = c.A + j * c.K;
+                for (int64_t s = 0; s < c.S; ++s) {
+                    int64_t k1 = (s + 1) * c.chunk;
+                    if (k1 > c.K) k1 = c.K;
+                    float acc = 0.0f;
+                    for (int64_t k = s * c.chunk; k < k1; ++k)
+                        acc = acc + rad_bf16_to_f32(a[k]) * rad_bf16_to_f32(xr[k]);
+                    part[(size_t)(j * c.S + s)] = acc;
+                }
+                float* p = part.data() + j * c.S;
+                for (int64_t st = c.S / 2; st > 0; st >>= 1)
+                    for (int64_t i = 0; i < st; ++i) p[i] = p[i] + p[i + st];
+                tv[(size_t)j] = p[0];
+                if (c.t) c.t[m * c.t_ld + j] = p[0];
+            }
+        } else {
+            for (int64_t j = 0; j < c.R; ++j) tv[(size_t)j] = c.t[m * c.t_ld + j];
+        }
+        for (int o = 0; o < c.n_out; ++o) {
+            const LoopkSiteCall::Out& q = c.out[o];
+            for (int64_t n = 0; n < q.N; ++n) {
+                const uint16_t* b = q.B + n * q.r;
+                int64_t j0 = 0;
+                if (q.seg) {
+                    int s = 0;
+                    while (s < 3 && n >= q.seg[s]) ++s;
+                    j0 = q.seg[4 + s];
+                }
+                float acc = 0.0f;
+                for (int64_t j = 0; j < q.r; ++j) acc = acc + tv[(size_t)(j0 + j)] * rad_bf16_to_f32(b[j]);
+                if (o == 0 && c.g) acc = c.g[n] * acc;
+                if (c.y_f32) {
+                    float* yp = (float*)q.y + m * q.y_ld + n;
+                    float yv = *yp;
+                    if (o == 0 && c.k1) yv = yv * c.k1[n];
+                    *yp = yv + acc;
+                } else {
+                    uint16_t* yp = (uint16_t*)q.y + m * q.y_ld + n;
+                    float yv = rad_bf16_to_f32(*yp);
+                    if (o == 0 && c.k1) yv = yv * c.k1[n];
+                    *yp = rad_f32_to_bf16(yv + acc);
+                }
+            }
+        }
+    }
+    return RAD_OK;
+}
+
+}  /* namespace */
+
+int loopk_ref_lora_site(const RadArgs* a, RadStream) {
+    LoopkSiteCall c{};
+    const int rc = loopk_site_args(a, &c);
+    return rc != RAD_OK ? rc : ref_site(c);
+}
+
+int loopk_ref_expand(const RadArgs* a, RadStream) {
+    LoopkSiteCall c{};
+    const int rc = loopk_expand_args(a, &c);
+    return rc != RAD_OK ? rc : ref_site(c);
 }

@@ -12,6 +12,8 @@ namespace {
 #define PS(k)  { (k), RAD_P_STR, RAD_REQUIRED, 0 }
 const RadParamSpec kEntryParams[] = { PI("M"), PI("n"), PI("hc"), PF("eps"), PS("dtype") };
 const RadParamSpec kScaleParams[] = { PI("M"), PI("n"), PS("dtype") };
+const RadParamSpec kSiteParams[] = { PI("M"), PI("K"), PI("R"), PS("dtype") };
+const RadParamSpec kExpandParams[] = { PI("M"), PI("N"), PI("R"), PS("dtype") };
 #undef PI
 #undef PF
 #undef PS
@@ -29,6 +31,28 @@ const RadOperandSpec kScaleOperands[] = {
     { "scale", RAD_OPD_IN,  1 },
     { "y",     RAD_OPD_OUT, 0 },
 };
+const RadOperandSpec kSiteOperands[] = {
+    { "x",       RAD_OPD_IN,    0 },
+    { "lora_a",  RAD_OPD_IN,    0 },
+    { "lora_b0", RAD_OPD_IN,    0 },
+    { "y0",      RAD_OPD_INOUT, 0 },
+    { "lora_b1", RAD_OPD_IN,    1 },
+    { "y1",      RAD_OPD_INOUT, 1 },
+    { "lora_b2", RAD_OPD_IN,    1 },
+    { "y2",      RAD_OPD_INOUT, 1 },
+    { "scale",   RAD_OPD_IN,    1 },
+    { "t",       RAD_OPD_OUT,   1 },
+    { "seg0",    RAD_OPD_IN,    1 },
+    { "seg1",    RAD_OPD_IN,    1 },
+    { "seg2",    RAD_OPD_IN,    1 },
+};
+const RadOperandSpec kExpandOperands[] = {
+    { "t",      RAD_OPD_IN,    0 },
+    { "lora_b", RAD_OPD_IN,    0 },
+    { "y",      RAD_OPD_INOUT, 0 },
+    { "g",      RAD_OPD_IN,    1 },
+    { "k1",     RAD_OPD_IN,    1 },
+};
 
 const RadOpSchema kSchemas[LOOPK_N_OPS] = {
     { "loop_entry_pre", kEntryParams, 5, kEntryOperands, 6,
@@ -40,6 +64,19 @@ const RadOpSchema kSchemas[LOOPK_N_OPS] = {
     { "loop_scale_cols", kScaleParams, 3, kScaleOperands, 3,
       "y[m, k] = bf16(x[m, k] * scale[k]) over [M, n] bf16 rows, scale [n] f32; without scale, "
       "y = x. y may be x." },
+    { "loop_lora_site", kSiteParams, 4, kSiteOperands, 13,
+      "A low-rank adapter site in one launch, for steps of few rows: t[m, j] = sum_k x[m, k] * "
+      "lora_a[j, k] (f32, R <= 128), then y_i[m, n] = y_i[m, n] + s * sum_j t[m, j] * "
+      "lora_b_i[n, j] for each given output i of up to three, s = scale[n] for output 0 where "
+      "scale is given and 1 otherwise. x, lora_a [R, K] and lora_b_i [N_i, R] are bf16; y_i is "
+      "`dtype` (bf16: f32 arithmetic, one rounding a value; or f32). Where t [M, R] f32 is "
+      "given it is written too. With seg_i ([8] i32: four ascending column ends, four j0) "
+      "lora_b_i is [N_i, r] and column n reads t[m, j0_q .. j0_q + r) for the first q with n < "
+      "end_q. Each sum is taken in a fixed order (loopk.hip)." },
+    { "loop_expand", kExpandParams, 4, kExpandOperands, 5,
+      "y[m, n] = y[m, n] * k1[n] + g[n] * sum_j t[m, j] * lora_b[n, j] over [M, N] rows of "
+      "`dtype` (bf16 or f32), t [M, R] f32 (R <= 128), lora_b [N, R] bf16, g and k1 [N] f32 and "
+      "each 1 where absent; the sum over j in order, f32 arithmetic, one rounding a value." },
 };
 
 const RadConstraint kEntryC[] = {
@@ -47,6 +84,14 @@ const RadConstraint kEntryC[] = {
 };
 const RadConstraint kScaleC[] = {
     RAD_CGE("M", 1), RAD_CGE("n", 1), RAD_CIN("dtype", "bf16"),
+};
+const RadConstraint kSiteC[] = {
+    RAD_CGE("M", 1), RAD_CGE("K", 1), RAD_CGE("R", 1), RAD_CLE("R", LOOPK_SITE_MAX_R),
+    RAD_CIN("dtype", "bf16 f32"),
+};
+const RadConstraint kExpandC[] = {
+    RAD_CGE("M", 1), RAD_CGE("N", 1), RAD_CGE("R", 1), RAD_CLE("R", LOOPK_SITE_MAX_R),
+    RAD_CIN("dtype", "bf16 f32"),
 };
 
 /* A dense-enough [rows, cols] view: unit column stride, any row pitch >= cols. Rank 3 and up with
@@ -82,7 +127,8 @@ bool vec_of(const RadTensor* t, int64_t n) {
 
 const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL, "loopk", "0.1.0",
-    "Looped Qwen4-Exp adapter: workspace-entry norms and state mix, column scale / copy", "gfx1201",
+    "Looped Qwen4-Exp adapter: workspace-entry norms and state mix, column scale / copy, one-launch "
+    "LoRA site and expand", "gfx1201",
 };
 
 }  /* namespace */
@@ -96,8 +142,24 @@ RadKernelInfo loopk_row(int op, RadLaunchFn launch, const char* name, int domain
     RadKernelInfo r{};
     r.name = name;
     r.op = kSchemas[op].op;
-    r.family = "norm";
-    if (op == 0) {
+    r.family = op >= 2 ? "lora" : "norm";
+    r.dtypes = "bf16 rows, f32 vectors, f32 arithmetic";
+    if (op == 2) {
+        r.computes = "a LoRA site in one launch: one block of 1,024 threads a row (or a few, each "
+                     "repeating the shrink) takes t = A x into LDS as R x S ordered partials "
+                     "combined pairwise, then every output's y += B t, one ordered sum a value";
+        r.shape = "any M (meant for <= 64), any K, R <= 128, up to three outputs";
+        r.dtypes = "bf16 x, A and B; f32 t and scale; bf16 or f32 y";
+        r.constraints = kSiteC;
+        r.n_constraints = (int)(sizeof kSiteC / sizeof kSiteC[0]);
+    } else if (op == 3) {
+        r.computes = "y = y * k1 + g * (B t) from a given t: one ordered sum a value, a block of "
+                     "1,024 threads a 1,024 columns of a row";
+        r.shape = "any M (meant for <= 64), any N, R <= 128";
+        r.dtypes = "f32 t, g and k1; bf16 B; bf16 or f32 y";
+        r.constraints = kExpandC;
+        r.n_constraints = (int)(sizeof kExpandC / sizeof kExpandC[0]);
+    } else if (op == 0) {
         r.computes = "the workspace entry's two grouped RMS norms, their gain-free bf16 rows and "
                      "the RMS-matched state mix: one block a row, the sums of squares in a fixed "
                      "order";
@@ -110,7 +172,6 @@ RadKernelInfo loopk_row(int op, RadLaunchFn launch, const char* name, int domain
         r.constraints = kScaleC;
         r.n_constraints = (int)(sizeof kScaleC / sizeof kScaleC[0]);
     }
-    r.dtypes = "bf16 rows, f32 vectors, f32 arithmetic";
     r.domain = domain;
     r.priority = domain == RAD_DOMAIN_DEVICE ? 100 : 0;
     r.launch = launch;
@@ -167,6 +228,126 @@ int loopk_scale_args(const RadArgs* a, LoopkScaleCall* out) {
     return RAD_OK;
 }
 
+namespace {
+
+/* A LoRA factor [rows, cols] bf16, dense. */
+bool factor_of(const RadTensor* t, int64_t* rows, int64_t cols) {
+    if (!t || !t->data || t->dtype != RAD_BF16 || t->rank != 2 || t->shape[1] != cols ||
+        t->stride[1] != 1 || t->stride[0] != cols || t->shape[0] <= 0)
+        return false;
+    *rows = t->shape[0];
+    return true;
+}
+const RadTensor* opt_arg(const RadArgs* a, int i) {
+    if (i >= a->n_t) return nullptr;
+    const RadTensor* t = rad_arg_in(a, i);
+    return t && t->data && t->dtype != RAD_DT_INVALID ? t : nullptr;
+}
+/* The fixed split of the shrink: S, the largest power of two with R * S <= 1,024 threads. */
+void site_split(LoopkSiteCall* c) {
+    int64_t S = 1;
+    while (S * 2 * c->R <= LOOPK_SITE_THREADS && S * 2 <= c->K) S *= 2;
+    c->S = S;
+    c->chunk = (c->K + S - 1) / S;
+}
+int site_y(const RadArgs* a, LoopkSiteCall* c, int o, const RadTensor* B, const RadTensor* Y,
+           const RadTensor* seg) {
+    const uint32_t ydt = c->y_f32 ? RAD_F32 : RAD_BF16;
+    int64_t N = 0, rows = 0, ld = 0;
+    (void)a;
+    if (!B || B->rank != 2) return RAD_E_SHAPE;
+    const int64_t r = seg ? B->shape[1] : c->R;
+    if (r <= 0 || r > c->R || !factor_of(B, &N, r)) return RAD_E_SHAPE;
+    if (seg && (seg->dtype != RAD_I32 || rad_tensor_numel(seg) < 8)) return RAD_E_SHAPE;
+    c->out[o].r = r;
+    c->out[o].seg = seg ? (const int32_t*)seg->data : nullptr;
+    if (!rows_of(Y, ydt, N, &rows, &ld)) return RAD_E_SHAPE;
+    if (o == 0) c->M = rows;
+    else if (rows < c->M) return RAD_E_SHAPE;
+    c->out[o].B = (const uint16_t*)B->data;
+    c->out[o].y = Y->data;
+    c->out[o].N = N;
+    c->out[o].y_ld = ld;
+    return RAD_OK;
+}
+int site_dtype(const RadArgs* a, LoopkSiteCall* c) {
+    const char* dt = rad_args_gets_or(a, "dtype", "bf16");
+    if (!std::strcmp(dt, "f32")) c->y_f32 = 1;
+    else if (std::strcmp(dt, "bf16")) return RAD_E_SHAPE;
+    return RAD_OK;
+}
+
+}  /* namespace */
+
+int loopk_site_args(const RadArgs* a, LoopkSiteCall* out) {
+    if (!a || !out || a->n_t < 4) return RAD_E_INVAL;
+    const RadTensor *X = rad_arg_in(a, 0), *A = rad_arg_in(a, 1);
+    if (!X || !A) return RAD_E_INVAL;
+    LoopkSiteCall c{};
+    int rc = site_dtype(a, &c);
+    if (rc != RAD_OK) return rc;
+    c.K = rad_args_geti_or(a, "K", 0);
+    if (c.K <= 0 || !A->data || A->dtype != RAD_BF16 || A->rank != 2 || A->shape[1] != c.K ||
+        A->stride[1] != 1 || A->stride[0] != c.K)
+        return RAD_E_SHAPE;
+    c.R = A->shape[0];
+    if (c.R <= 0 || c.R > LOOPK_SITE_MAX_R) return RAD_E_SHAPE;
+    for (int o = 0; o < LOOPK_SITE_OUTS; ++o) {
+        const RadTensor *B = opt_arg(a, 2 + 2 * o), *Y = opt_arg(a, 3 + 2 * o);
+        if (!B && !Y && o > 0) continue;
+        if (!B || !Y || c.n_out != o) return RAD_E_SHAPE;      /* outputs are given in order */
+        rc = site_y(a, &c, o, B, Y, opt_arg(a, 10 + o));
+        if (rc != RAD_OK) return rc;
+        c.n_out = o + 1;
+    }
+    int64_t rx = 0;
+    if (!rows_of(X, RAD_BF16, c.K, &rx, &c.x_ld) || rx < c.M || c.M <= 0 || c.M > 0x7fffffff)
+        return RAD_E_SHAPE;
+    c.x = (const uint16_t*)X->data;
+    c.A = (const uint16_t*)A->data;
+    if (const RadTensor* S = opt_arg(a, 8)) {
+        if (!vec_of(S, c.out[0].N)) return RAD_E_SHAPE;
+        c.g = (const float*)S->data;
+    }
+    if (const RadTensor* T = opt_arg(a, 9)) {
+        int64_t rt = 0;
+        if (!rows_of(T, RAD_F32, c.R, &rt, &c.t_ld) || rt < c.M) return RAD_E_SHAPE;
+        c.t = (float*)T->data;
+    }
+    site_split(&c);
+    *out = c;
+    return RAD_OK;
+}
+
+int loopk_expand_args(const RadArgs* a, LoopkSiteCall* out) {
+    if (!a || !out || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *T = rad_arg_in(a, 0), *B = rad_arg_in(a, 1), *Y = rad_arg_in(a, 2);
+    if (!T || !B || !Y || !B->data || B->rank != 2) return RAD_E_INVAL;
+    LoopkSiteCall c{};
+    int rc = site_dtype(a, &c);
+    if (rc != RAD_OK) return rc;
+    c.R = B->shape[1];
+    if (c.R <= 0 || c.R > LOOPK_SITE_MAX_R) return RAD_E_SHAPE;
+    rc = site_y(a, &c, 0, B, Y, nullptr);
+    if (rc != RAD_OK) return rc;
+    c.n_out = 1;
+    int64_t rt = 0;
+    if (!rows_of(T, RAD_F32, c.R, &rt, &c.t_ld) || rt < c.M || c.M <= 0 || c.M > 0x7fffffff)
+        return RAD_E_SHAPE;
+    c.t = (float*)T->data;
+    if (const RadTensor* G = opt_arg(a, 3)) {
+        if (!vec_of(G, c.out[0].N)) return RAD_E_SHAPE;
+        c.g = (const float*)G->data;
+    }
+    if (const RadTensor* K1 = opt_arg(a, 4)) {
+        if (!vec_of(K1, c.out[0].N)) return RAD_E_SHAPE;
+        c.k1 = (const float*)K1->data;
+    }
+    c.S = 1; c.chunk = 0;
+    *out = c;
+    return RAD_OK;
+}
+
 /* ---------------------------------------------------------------- exports */
 extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
@@ -188,11 +369,15 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
 #ifdef LOOPK_WITH_DEVICE
         loopk_row(0, loopk_dev_entry_pre,  "loopk_entry_pre",      RAD_DOMAIN_DEVICE),
         loopk_row(1, loopk_dev_scale_cols, "loopk_scale_cols",     RAD_DOMAIN_DEVICE),
+        loopk_row(2, loopk_dev_lora_site,  "loopk_lora_site",      RAD_DOMAIN_DEVICE),
+        loopk_row(3, loopk_dev_expand,     "loopk_expand",         RAD_DOMAIN_DEVICE),
 #endif
         loopk_row(0, loopk_ref_entry_pre,  "ref_loopk_entry_pre",  RAD_DOMAIN_HOST),
         loopk_row(1, loopk_ref_scale_cols, "ref_loopk_scale_cols", RAD_DOMAIN_HOST),
+        loopk_row(2, loopk_ref_lora_site,  "ref_loopk_lora_site",  RAD_DOMAIN_HOST),
+        loopk_row(3, loopk_ref_expand,     "ref_loopk_expand",     RAD_DOMAIN_HOST),
     };
     return i >= 0 && i < LOOPK_N_DEV + LOOPK_N_OPS ? &rows[i] : nullptr;
 }
-/* Both device kernels touch only their operands. */
+/* Every device kernel touches only its operands. */
 extern "C" int rad_kernel_concurrent(int i) { return i >= 0 && i < LOOPK_N_DEV ? 1 : 0; }

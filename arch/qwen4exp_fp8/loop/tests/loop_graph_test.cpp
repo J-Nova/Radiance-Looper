@@ -226,16 +226,30 @@ size_t want_shrinks(int T) { return (size_t)(T - 1) * (2 + 16 * 4) + 8 * 4; }
 size_t want_expands(int T) {
     return (size_t)(T - 1) * (1 + 16 + 12 * 3 + 4 * 4 + 16 * 3) + (6 * 3 + 2 * 4 + 8 * 3);
 }
+/* The same step at up to Loop::fused_rows rows, in loopk's one-launch forms:
+ *   loop_lora_site  per extra pass: 16 layers x (in, out, router, down); coda: 8 x 4
+ *   loop_expand     per extra pass: 16 mixers + 16 shared gate_up; coda: 8 shared gate_up
+ *   lora_shrink     the entry's and the mixers' one stacked shrink a pass
+ *   lora_expand     the entry's
+ * 141 adapter launches a T = 2 decode step with the entry's norms and the anchor's copy (283 as
+ * pairs). */
+size_t want_sites(int T) { return (size_t)(T - 1) * (16 * 4) + 8 * 4; }
+size_t want_applies(int T) { return (size_t)(T - 1) * (16 + 16) + 8; }
 
 }  /* namespace */
 
 TEST(the_looped_step_lints_clean_and_issues_the_adapter_at_one_two_and_four_ranks) {
     if (!have_adapter()) SKIP("no adapter (LOOP_TEST_ADAPTER)");
     Q4 q;
+    /* `pairs`: RADIANCE_LOOP_FUSED_ROWS=0, libr4d's shrink / expand pair at every height. */
+    for (int pairs : { 0, 1 })
     for (int T : { 2, 3 })
         for (int world : { 1, 2, 4 })
             for (int rank = 0; rank < world; ++rank) {
+                if (pairs && (T != 2 || world != 2)) continue;
                 Env env(kAdapter, T);
+                if (pairs) setenv("RADIANCE_LOOP_FUSED_ROWS", "0", 1);
+                else unsetenv("RADIANCE_LOOP_FUSED_ROWS");
                 RadBuilder b;
                 iqr_like(&b);
                 RadBuildCtx ctx = q4_ctx(rank, world);
@@ -263,13 +277,37 @@ TEST(the_looped_step_lints_clean_and_issues_the_adapter_at_one_two_and_four_rank
                     const RadCtx& c = *v[0];
                     /* A rank with no attention head computes no attention LoRA. */
                     const bool azero = m.g.attn_zero;
-                    const size_t sh = want_shrinks(T) - (azero ? (size_t)(T - 1) * 4 * 2 + 2 * 2 : 0);
-                    const size_t ex = want_expands(T) - (azero ? (size_t)(T - 1) * 4 * 4 + 2 * 4 : 0);
-                    CHECK_EQ(count_issues(b, c, "lora_shrink"), sh);
-                    CHECK_EQ(count_issues(b, c, "lora_expand"), ex);
+                    const size_t az2 = azero ? (size_t)(T - 1) * 4 * 2 + 2 * 2 : 0;
+                    int64_t rows = 0;
+                    for (int n : s.dq) rows += n;
+                    for (int n : s.pq) rows += n;
+                    const bool few = pairs == 0 && rows <= m.loop.fused_rows;
+                    CHECK_EQ(m.loop.fused_rows, pairs ? 0 : 64);
+                    if (few) {
+                        CHECK_EQ(count_issues(b, c, "loop_lora_site"), want_sites(T) - az2);
+                        CHECK_EQ(count_issues(b, c, "loop_expand"), want_applies(T));
+                        CHECK_EQ(count_issues(b, c, "lora_shrink"), (size_t)(T - 1) * 2);
+                        CHECK_EQ(count_issues(b, c, "lora_expand"), (size_t)(T - 1));
+                        /* the anchor's copy alone */
+                        CHECK_EQ(count_issues(b, c, "loop_scale_cols"), (size_t)1);
+                        if (T == 2 && !azero) {
+                            size_t all = 0;
+                            for (const char* n : { "loop_lora_site", "loop_expand", "lora_shrink",
+                                                   "lora_expand", "loop_entry_pre", "loop_scale_cols" })
+                                all += count_issues(b, c, n);
+                            CHECK_EQ(all, (size_t)141);
+                        }
+                    } else {
+                        const size_t sh = want_shrinks(T) - az2;
+                        const size_t ex = want_expands(T) - (azero ? (size_t)(T - 1) * 4 * 4 + 2 * 4 : 0);
+                        CHECK_EQ(count_issues(b, c, "lora_shrink"), sh);
+                        CHECK_EQ(count_issues(b, c, "lora_expand"), ex);
+                        CHECK_EQ(count_issues(b, c, "loop_lora_site"), (size_t)0);
+                        CHECK_EQ(count_issues(b, c, "loop_expand"), (size_t)0);
+                        /* The anchor's copy and a scale in front of every looped layer-pass. */
+                        CHECK_EQ(count_issues(b, c, "loop_scale_cols"), (size_t)1 + (size_t)(T - 1) * 16);
+                    }
                     CHECK_EQ(count_issues(b, c, "loop_entry_pre"), (size_t)(T - 1));
-                    /* The anchor's copy and a scale in front of every looped layer-pass. */
-                    CHECK_EQ(count_issues(b, c, "loop_scale_cols"), (size_t)1 + (size_t)(T - 1) * 16);
                     /* Each pass's KV operands name its own virtual layers, each of them, and no
                      * real core layer is issued against more than once. */
                     std::map<int64_t, int> kv_layers;
@@ -289,6 +327,7 @@ TEST(the_looped_step_lints_clean_and_issues_the_adapter_at_one_two_and_four_rank
                         }
                     if (::radtest::failures() != 0) return;
                 }
+                unsetenv("RADIANCE_LOOP_FUSED_ROWS");
             }
     CHECK(true);
 }

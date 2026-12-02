@@ -14,13 +14,18 @@
  *       entry      loop_entry_pre (norms, cat, state mix) + lora_shrink/expand (rank 128)
  *       mixers     one lora_shrink of cat's first half against all 16 stacked A' (rank 16 x 128)
  *       for each core layer i:
- *           mixer i    loop_scale_cols (h *= 1 + dkappa) + lora_expand (h += gamma * t_i @ B_i^T)
+ *           mixer i    h = h * (1 + dkappa) + gamma * t_i @ B_i^T (one loop_expand)
  *           the layer  a copy of the real layer whose blocks carry `layer` = the pass's virtual
  *                      layer id, so the delta net's state and convolution window, the attention's K
  *                      and V and the indexer's tail and block keys are the pass's own, and the
  *                      per-pass LoRAs issued from the blocks' hooks (arch/common/rad_loop_hook.h)
  *   layers core_end .. core_end+n_coda-1   copies with the coda LoRAs (no pass terms)
  *   the rest                          stock
+ *
+ * A LoRA site is one launch (loopk's loop_lora_site; the feed-forward's two hooks: a site that
+ * also writes `t`, then a loop_expand) on a step of at most Loop::fused_rows rows. A wider step
+ * (prefill) issues libr4d's lora_shrink / lora_expand pair for every site, and loop_scale_cols +
+ * lora_expand for a mixer: those are tiled for many rows.
  *
  * Nothing here exists when the adapter is absent or T is 1: `on` is false, declare adds no group
  * binding, buffer or op, and the step issues the stock program.
@@ -59,6 +64,12 @@ struct LoopExpand {
     rad_buf y = 0;
     int64_t pitch = 0, col0 = 0, N = 0;
     const uint16_t* B = nullptr;            /* device, bf16 */
+    /* For the one-launch form: B without the zero padding, [N, rc], and which rc columns of t
+     * each run of the output's columns reads (loopk.h, LoopkSiteCall::Out::seg). Null: B as it
+     * is. */
+    const uint16_t* Bc = nullptr;
+    const int32_t*  seg = nullptr;
+    int64_t rc = 0;
 };
 
 /* One LoRA site: a lora_shrink of the projection(s)' shared plain input against the stacked A
@@ -70,6 +81,10 @@ struct LoopSite {
     const uint16_t* A = nullptr;            /* device, bf16 */
     int     n_out = 0;
     LoopExpand out[3];
+    /* The one-launch forms (0: not declared, the pair is issued at every height). */
+    rad_op  op_fused = 0;       /* loop_lora_site over every output */
+    rad_op  op_fused0 = 0;      /* ...over output 0 alone, writing t (the feed-forward's router hook) */
+    rad_op  op_exp1 = 0;        /* loop_expand of output 1 from that t (its shared gate_up hook) */
     bool on() const { return op_shrink != 0 && R > 0; }
 };
 
@@ -113,6 +128,10 @@ struct Loop {
     rad_buf b_anchor = 0, b_cat = 0, b_zmix = 0, b_tent = 0, b_t = 0;      /* PERSIST */
     rad_op  op_entry_pre = 0, op_scale = 0, op_copy = 0;
     rad_op  op_ent_shrink = 0, op_ent_expand = 0, op_mix_shrink = 0, op_mix_expand = 0;
+    /* A mixer's one-launch form, for steps of at most `fused_rows` rows (as the sites' forms:
+     * RADIANCE_LOOP_FUSED_ROWS, default 64; 0: never). */
+    rad_op  op_mix_apply = 0;
+    int64_t fused_rows = 64;
 
     /* The rank's device allocation and the arrays in it. */
     void*   dev = nullptr;

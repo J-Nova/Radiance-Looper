@@ -18,6 +18,8 @@
  *   RADIANCE_LOOP_CVEC      "all" (default: the control vector's projection follows every pass's
  *                           FFN write, as Strata) or "pass0"
  *   RADIANCE_LOOP_TMAX      the slot cap's t_max (loop_adapter.h, Config::t_max); unset = none
+ *   RADIANCE_LOOP_FUSED_ROWS  the tallest step whose LoRA sites and mixers take loopk's one-launch
+ *                           forms (default 64; 0: libr4d's lora_shrink / lora_expand everywhere)
  *   RADIANCE_LOOP_ABLATE    debugging, timing only (THE OUTPUT IS WRONG): a comma list of
  *                           "lora" (the blocks' hooks issue nothing), "fuse" (with lora: the pass
  *                           and coda layers keep the fused router and shared gate_up), "mix" (no
@@ -134,6 +136,9 @@ static int loop_resolve(RadBuilder* b, const RadBuildCtx* ctx, Model& m) {
     L.core_end = c.core_end;
     L.n_coda = c.coda_layers;
     L.D = ad->wide();
+    L.fused_rows = loop_env_int("RADIANCE_LOOP_FUSED_ROWS", 64);
+    if (L.fused_rows < 0) L.fused_rows = 0;
+    if (L.fused_rows > g.max_tok) L.fused_rows = g.max_tok;
     if (const char* e = std::getenv("RADIANCE_LOOP_CVEC"); e && !std::strcmp(e, "pass0"))
         L.cvec_in_passes = false;
     if (say && loop_ablate())
@@ -187,6 +192,8 @@ struct LoopBlob {
 struct LoopKindOps {
     rad_op shrink = 0;
     rad_op expand[3] = { 0, 0, 0 };
+    rad_op fused = 0, fused0 = 0, exp1 = 0;     /* the one-launch forms (LoopSite) */
+    bool   fused_tried = false;
 };
 
 struct LoopBuild {
@@ -195,6 +202,7 @@ struct LoopBuild {
     LoopBlob    blob;
     LoopKindOps gdn_in, gdn_out, attn_in, attn_out, ffn, down;
     int64_t     max_n = 0;          /* the widest expand, for the ones vector */
+    bool        fused = false;      /* the loaded loopk has the one-launch ops and they are wanted */
 };
 
 static rad_op loop_shrink_op(LoopBuild& B, int64_t K, int64_t R, rad_buf x, rad_buf t) {
@@ -215,6 +223,35 @@ static rad_op loop_expand_op(LoopBuild& B, int64_t N, int64_t R, rad_buf t, rad_
               {t, y}, {y});
 }
 
+/* loopk's one-launch site: reads x and every y, writes every y and (`t`) the site's t. 0 where no
+ * kernel takes it; the pair is then issued at every height. */
+static rad_op loop_fused_op(LoopBuild& B, int64_t K, int64_t R, rad_buf x, const rad_buf* y, int n_y,
+                            rad_buf t) {
+    const Geom& g = B.m->g;
+    const rad_op h = RAD_OP(B.b, "loop_lora_site",
+                            RAD_PARAMS(RAD_RANGE("M", 1, B.m->loop.fused_rows), RAD_INT("K", K),
+                                       RAD_INT("R", R), RAD_STR("dtype", g.dtype)),
+                            RAD_NOWEIGHTS);
+    if (h == RAD_NULL_HANDLE) return h;
+    rad_buf rd[4], wr[4];
+    int n_rd = 0, n_wr = 0;
+    rd[n_rd++] = x;
+    for (int i = 0; i < n_y; ++i) { rd[n_rd++] = y[i]; wr[n_wr++] = y[i]; }
+    if (t) wr[n_wr++] = t;
+    rad_op_reads(B.b, h, rd, n_rd);
+    rad_op_writes(B.b, h, wr, n_wr);
+    return h;
+}
+/* loopk's y = y * k1 + g * (t @ B^T) from a t already made. */
+static rad_op loop_apply_op(LoopBuild& B, int64_t N, int64_t R, rad_buf t, rad_buf y) {
+    const Geom& g = B.m->g;
+    return rw(B.b, RAD_OP(B.b, "loop_expand",
+                          RAD_PARAMS(RAD_RANGE("M", 1, B.m->loop.fused_rows), RAD_INT("N", N),
+                                     RAD_INT("R", R), RAD_STR("dtype", g.dtype)),
+                          RAD_NOWEIGHTS),
+              {t, y}, {y});
+}
+
 /* One site: its shapes, its ops (declared once a kind) and its arrays. `share`, a site of the same
  * layer in another pass, lends its A (the pass terms are folded into B alone). */
 struct LoopSiteSpec {
@@ -226,8 +263,10 @@ struct LoopSiteSpec {
     std::vector<Out> outs;
 };
 
+/* `two_hooks` (the feed-forward): output 0 follows the shrink at one hook, output 1 comes at a
+ * later one, so the one-launch form is a site over output 0 that writes t, then a loop_expand. */
 static int loop_site(LoopBuild& B, LoopKindOps& ops, const LoopSiteSpec& s, int64_t r_each,
-                     LoopSite* out, const LoopSite* share, size_t* a_off) {
+                     LoopSite* out, const LoopSite* share, size_t* a_off, bool two_hooks = false) {
     const Loop& L = B.m->loop;
     const int64_t R = r_each * (int64_t)s.mods.size();
     if (R <= 0 || R > L.t_pitch || s.outs.empty() || s.outs.size() > 3) return RAD_E_INVAL;
@@ -250,6 +289,19 @@ static int loop_site(LoopBuild& B, LoopKindOps& ops, const LoopSiteSpec& s, int6
     }
     if (!st.op_shrink) return RAD_E_INVAL;
     for (int i = 0; i < st.n_out; ++i) if (!st.out[i].op) return RAD_E_INVAL;
+    if (B.fused && !ops.fused_tried) {
+        ops.fused_tried = true;
+        rad_buf ys[3] = { 0, 0, 0 };
+        for (int i = 0; i < st.n_out; ++i) ys[i] = st.out[i].y;
+        if (!two_hooks) {
+            ops.fused = loop_fused_op(B, s.K, R, s.x, ys, st.n_out, 0);
+        } else if (st.n_out <= 2) {
+            ops.fused0 = loop_fused_op(B, s.K, R, s.x, ys, 1, st.n_out > 1 ? L.b_t : 0);
+            if (st.n_out > 1) ops.exp1 = loop_apply_op(B, st.out[1].N, R, L.b_t, ys[1]);
+            if (st.n_out > 1 && !ops.exp1) ops.fused0 = 0;       /* both or neither */
+        }
+    }
+    st.op_fused = ops.fused; st.op_fused0 = ops.fused0; st.op_exp1 = ops.exp1;
     *out = st;
     /* The arrays, at the final address of *out (the caller's LoopLayer never moves). */
     if (share) B.blob.alias(&out->A, *a_off);
@@ -257,6 +309,27 @@ static int loop_site(LoopBuild& B, LoopKindOps& ops, const LoopSiteSpec& s, int6
     if (!B.blob.dry)
         for (size_t i = 0; i < s.outs.size(); ++i)
             B.blob.put(&out->out[i].B, loopq::stack_b(s.outs[i].pieces, R));
+    /* The one-launch site's B: each piece's own r_each columns, and the table of which columns of
+     * t its run of the output reads. A site of one module is its padded B as it is. The feed-
+     * forward's second output goes through loop_expand, which takes the padded one. */
+    if (!B.blob.dry && (out->op_fused || out->op_fused0) && R != r_each)
+        for (size_t i = 0; i < s.outs.size() && !(two_hooks && i > 0); ++i) {
+            const auto& pc = s.outs[i].pieces;
+            if (pc.size() > 4) continue;
+            std::vector<loopq::BPiece> flat = pc;
+            std::vector<int32_t> seg(8, 0);
+            int64_t end = 0;
+            for (size_t q = 0; q < flat.size(); ++q) {
+                flat[q].j0 = 0;
+                end += pc[q].rows.n();
+                seg[q] = (int32_t)end;
+                seg[4 + q] = (int32_t)pc[q].j0;
+            }
+            for (size_t q = flat.size(); q < 4; ++q) { seg[q] = seg[q - 1]; seg[4 + q] = seg[4 + q - 1]; }
+            B.blob.put(&out->out[i].Bc, loopq::stack_b(flat, r_each));
+            B.blob.put(&out->out[i].seg, seg);
+            out->out[i].rc = r_each;
+        }
     return RAD_OK;
 }
 
@@ -373,7 +446,7 @@ static int loop_layer_sites(LoopBuild& B, const Layer& lay, LoopLayer& d, int T,
             si.outs.push_back({ lay.mlp.w.sgu, 2 * sn,
                                 { { &sg, { sl, sl + sn }, r }, { &su, { sl, sl + sn }, 2 * r } } });
         }
-        RAD_ARCH_TRY(loop_site(B, B.ffn, si, r, &d.ffn, share_a ? &d.ffn : nullptr, &aoff->ffn));
+        RAD_ARCH_TRY(loop_site(B, B.ffn, si, r, &d.ffn, share_a ? &d.ffn : nullptr, &aoff->ffn, true));
         if (shared && sd.ok()) {
             if (sd.r != r || sd.out != g.n_embd || sl + sn > sd.in)
                 return bad("mlp.shared_expert.down_proj", "shape");
@@ -495,6 +568,9 @@ static int loop_declare(RadBuilder* b, const RadBuildCtx* ctx, Model& m) {
     LoopBuild B;
     B.b = b; B.m = &m;
     B.blob.dry = ctx->shape_probe != 0;
+    /* The one-launch forms, where the loaded loopk has them (an older library: the pair). */
+    B.fused = L.fused_rows > 0 && rad_op_declared(b, "loop_lora_site") &&
+              rad_op_declared(b, "loop_expand");
     L.op_ent_shrink = rw(b, RAD_OP(b, "lora_shrink",
                                RAD_PARAMS(RAD_RANGE("M", 1, Tm), RAD_INT("K", 2 * D),
                                           RAD_INT("R", L.R_ent), RAD_INT("S", 1),
@@ -509,6 +585,7 @@ static int loop_declare(RadBuilder* b, const RadBuildCtx* ctx, Model& m) {
                                RAD_NOWEIGHTS),
                          {L.b_cat}, {L.b_zmix});
     L.op_mix_expand = loop_expand_op(B, D, L.R_mix, L.b_zmix, L.b_h);
+    if (B.fused) L.op_mix_apply = loop_apply_op(B, D, L.R_mix, L.b_zmix, L.b_h);
     if (!L.op_entry_pre || !L.op_scale || !L.op_copy || !L.op_ent_shrink || !L.op_ent_expand ||
         !L.op_mix_shrink || !L.op_mix_expand) {
         fprintf(stderr, "radiance: qwen4exp loop: an op of the entry or the mixers resolves to no "
@@ -728,6 +805,35 @@ static void loop_issue_expand(RadCtx* c, const Loop& L, const LoopSite& s, const
                 brow_slice(e.y, r0, rows, e.pitch));
 }
 
+/* A site's one launch: outputs [0, n_out) of it, t written to the site's rows of `loop_t` where
+ * `t_out`. */
+static void loop_issue_fused(RadCtx* c, const Loop& L, const LoopSite& s, rad_op op, int n_out,
+                             bool t_out, int64_t r0, int64_t rows) {
+    RadOperand o[13];
+    for (RadOperand& q : o) q = RAD_NONE;
+    o[0] = brow_slice(s.x, r0, rows, s.x_pitch);
+    o[1] = praw2(s.A, RAD_BF16, s.R, s.K);
+    int n = 2 + 2 * n_out;
+    for (int i = 0; i < n_out; ++i) {
+        const LoopExpand& e = s.out[i];
+        o[2 + 2 * i] = e.seg ? praw2(e.Bc, RAD_BF16, e.N, e.rc) : praw2(e.B, RAD_BF16, e.N, s.R);
+        o[3 + 2 * i] = brow_slice(e.y, r0, rows, e.pitch);
+        if (e.seg) { o[10 + i] = praw(e.seg, RAD_I32, 8); n = 11 + i; }
+    }
+    if (t_out && n < 10) n = 10;
+    if (t_out) o[9] = bcol_at(L.b_t, r0, L.t_pitch, 0, s.R, rows);
+    rad_issue(c, op, o, n, rows);
+}
+/* y = y * k1 + g * (t @ B^T), g and k1 where given. */
+static void loop_issue_apply(RadCtx* c, rad_op op, RadOperand t, const uint16_t* Bm, int64_t N,
+                             int64_t R, RadOperand y, const float* g, const float* k1, int64_t rows) {
+    RadOperand o[5] = { t, praw2(Bm, RAD_BF16, N, R), y, RAD_NONE, RAD_NONE };
+    int n = 3;
+    if (g)  { o[3] = praw(g, RAD_F32, N); n = 4; }
+    if (k1) { o[4] = praw(k1, RAD_F32, N); n = 5; }
+    rad_issue(c, op, o, n, rows);
+}
+
 /* The blocks' hook (loop_hook.h): the LoRAs of one site of one layer of one pass. */
 static void loop_hook_fn(const void* u, RadCtx* c, int site, int64_t T, int64_t r0, int64_t rows) {
     const LoopLayer& d = *(const LoopLayer*)u;
@@ -747,33 +853,63 @@ static void loop_hook_fn(const void* u, RadCtx* c, int site, int64_t T, int64_t 
         loop_issue_expand(c, L, s, e, r0, rows);
         if (dump) loop_dump_site(c, d, rank, nm, "post", i, e.y, e.pitch, e.N, r0, rows);
     };
+    /* A step of few rows takes the one-launch forms. */
+    const bool few = rows <= L.fused_rows;
+    auto pre_post = [&](const LoopSite& s, int i0, int i1, const char* nm, const char* what) {
+        if (!dump) return;
+        for (int i = i0; i < i1; ++i)
+            loop_dump_site(c, d, rank, nm, what, i, s.out[i].y, s.out[i].pitch, s.out[i].N, r0, rows);
+    };
+    /* A whole site at one hook. */
+    auto whole = [&](const LoopSite& s, const char* nm) {
+        if (!s.on()) return;
+        if (few && s.op_fused) {
+            if (dump) loop_dump_site(c, d, rank, nm, "x", -1, s.x, s.x_pitch, s.K, r0, rows);
+            pre_post(s, 0, s.n_out, nm, "pre");
+            loop_issue_fused(c, L, s, s.op_fused, s.n_out, false, r0, rows);
+            pre_post(s, 0, s.n_out, nm, "post");
+            return;
+        }
+        shrink(s, nm);
+        for (int i = 0; i < s.n_out; ++i) expand(s, i, nm);
+    };
     switch (site) {
     case kLoopGdnIn:
     case kLoopAttnIn:
-        if (!d.in.on()) break;
-        shrink(d.in, "in");
-        for (int i = 0; i < d.in.n_out; ++i) expand(d.in, i, "in");
+        whole(d.in, "in");
         break;
     case kLoopGdnOut:
     case kLoopAttnOut:
-        if (!d.out.on()) break;
-        shrink(d.out, "out");
-        expand(d.out, 0, "out");
+        whole(d.out, "out");
         break;
     case kLoopFfnRouter:
         /* The block input's shrink here rather than at the top of the pass: the router GEMM only
          * read `h.x`, so `t` is the same, and the shared arm's expand (kLoopFfnSgu) comes later. */
         if (!d.ffn.on()) break;
+        if (few && d.ffn.op_fused0) {
+            if (dump) loop_dump_site(c, d, rank, "ffn", "x", -1, d.ffn.x, d.ffn.x_pitch, d.ffn.K, r0, rows);
+            pre_post(d.ffn, 0, 1, "ffn", "pre");
+            loop_issue_fused(c, L, d.ffn, d.ffn.op_fused0, 1, d.ffn.n_out > 1, r0, rows);
+            pre_post(d.ffn, 0, 1, "ffn", "post");
+            break;
+        }
         shrink(d.ffn, "ffn");
         expand(d.ffn, 0, "ffn");
         break;
     case kLoopFfnSgu:
-        if (d.ffn.on() && d.ffn.n_out > 1) expand(d.ffn, 1, "ffn");
+        if (!d.ffn.on() || d.ffn.n_out < 2) break;
+        if (few && d.ffn.op_fused0) {
+            const LoopExpand& e = d.ffn.out[1];
+            pre_post(d.ffn, 1, 2, "ffn", "pre");
+            loop_issue_apply(c, d.ffn.op_exp1, bcol_at(L.b_t, r0, L.t_pitch, 0, d.ffn.R, rows), e.B,
+                             e.N, d.ffn.R, brow_slice(e.y, r0, rows, e.pitch), nullptr, nullptr, rows);
+            pre_post(d.ffn, 1, 2, "ffn", "post");
+            break;
+        }
+        expand(d.ffn, 1, "ffn");
         break;
     case kLoopFfnDown:
-        if (!d.down.on()) break;
-        shrink(d.down, "down");
-        expand(d.down, 0, "down");
+        whole(d.down, "down");
         break;
     default:
         break;
@@ -794,6 +930,8 @@ static void loop_pass_enter(RadCtx* c, const Loop& L, int p, int64_t T) {
     RAD_ISSUE_N(c, L.op_entry_pre, T,
                 brows(L.b_anchor, T), brows(L.b_h, T), praw(L.ent_ws, RAD_F32, D),
                 praw(L.ent_gs[(size_t)(p - 1)], RAD_F32, D), brows(L.b_cat, T), brows(L.b_h, T));
+    /* The entry's rank-128 LoRA over the 20,480-wide cat stays libr4d's pair at every height: its
+     * shrink is a WMMA's work (one block a row takes 90 us for it, the pair 30). */
     RAD_ISSUE_N(c, L.op_ent_shrink, T,
                 brows(L.b_cat, T), RAD_NONE, slot, praw2(L.ent_A, RAD_BF16, L.R_ent, 2 * D),
                 brows(L.b_tent, T));
@@ -810,6 +948,11 @@ static void loop_pass_enter(RadCtx* c, const Loop& L, int p, int64_t T) {
 static void loop_mix(RadCtx* c, const Loop& L, const LoopLayer& d, int i, int64_t T) {
     const int64_t D = L.D;
     if (loop_ablate() & kLoopAblMix) return;
+    if (T <= L.fused_rows && L.op_mix_apply) {
+        loop_issue_apply(c, L.op_mix_apply, bcol(L.b_zmix, (int64_t)i * L.R_mix, L.R_mix, T),
+                         d.mix_B, D, L.R_mix, brows(L.b_h, T), d.mix_g, d.mix_k1, T);
+        return;
+    }
     RAD_ISSUE_N(c, L.op_scale, T, brows(L.b_h, T), praw(d.mix_k1, RAD_F32, D), brows(L.b_h, T));
     RAD_ISSUE_N(c, L.op_mix_expand, T,
                 bcol(L.b_zmix, (int64_t)i * L.R_mix, L.R_mix, T), praw(L.slot0, RAD_I32, T),

@@ -1,7 +1,7 @@
 # loopk -- the looped qwen4exp adapter's own ops (docs/LOOP.md), a kernel plugin beside libr4d.
 #
-# Two ops only arch/qwen4exp_fp8's loop issues (loop_entry_pre, loop_scale_cols), each with a gfx12
-# device row and a host reference row. A home with no loop adapter loads it and never resolves an
+# Four ops only arch/qwen4exp_fp8's loop issues (loop_entry_pre, loop_scale_cols, loop_lora_site,
+# loop_expand), each with a gfx12 device row and a host reference row. A home with no loop adapter loads it and never resolves an
 # op to it. Where a deployment names its kernel libraries (`kernels:`), add `loopk` to the list.
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
