@@ -43,6 +43,11 @@ YAML notes:
 - Where the config names its kernel libraries (`kernels:`), add `loopk` to the list. With no list every library in
   the home loads, `loopk` included.
 - Keep the trunk and the KV resident (no KV streaming): the passes read layers 16..31's weights again behind layer 31.
+- Draft depth at T = 2: `num-speculative-tokens: 4` with `draft-window: adaptive` and `draft-coupling: on`. A looped
+  step costs about half more than a stock one while a draft round costs the same, so one draft more than the
+  drafter's own 3 pays: +5% for a single stream, eight streams unchanged (depths 3 to 6 are level there).
+  Speculation itself is checked at T = 2: its disagreements with a speculation-off run are the stock model's own
+  (1.5% of positions, all near ties).
 - `deterministic` pins placement and is slow with `placement: expert_tiered`; leave it off.
 - A looped step always runs serially (the pipelined prefill step is switched off while the loop is on; at TP2 it is
   off anyway).
