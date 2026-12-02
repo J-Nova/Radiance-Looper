@@ -18,6 +18,10 @@
  *   RADIANCE_LOOP_CVEC      "all" (default: the control vector's projection follows every pass's
  *                           FFN write, as Strata) or "pass0"
  *   RADIANCE_LOOP_TMAX      the slot cap's t_max (loop_adapter.h, Config::t_max); unset = none
+ *   RADIANCE_LOOP_ABLATE    debugging, timing only (THE OUTPUT IS WRONG): a comma list of
+ *                           "lora" (the blocks' hooks issue nothing), "fuse" (with lora: the pass
+ *                           and coda layers keep the fused router and shared gate_up), "mix" (no
+ *                           mixers). What a step loses with each is that part's cost.
  */
 
 /* ============================== options ============================== */
@@ -28,6 +32,21 @@ static int loop_env_int(const char* name, int dflt) {
     char* end = nullptr;
     const long v = std::strtol(e, &end, 10);
     return end && *end == '\0' ? (int)v : dflt;
+}
+
+/* RADIANCE_LOOP_ABLATE, read once. */
+enum { kLoopAblLora = 1, kLoopAblFuse = 2, kLoopAblMix = 4 };
+static int loop_ablate() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_LOOP_ABLATE");
+        int r = 0;
+        if (e && std::strstr(e, "lora")) r |= kLoopAblLora;
+        if (e && std::strstr(e, "fuse")) r |= kLoopAblFuse;
+        if (e && std::strstr(e, "mix"))  r |= kLoopAblMix;
+        if ((r & kLoopAblFuse) && !(r & kLoopAblLora)) r &= ~kLoopAblFuse;   /* the hooks need the plain outputs */
+        return r;
+    }();
+    return v;
 }
 
 /* <home> of <home>/architectures/<this plugin>.so, or "" where the loader gives no path. */
@@ -117,6 +136,10 @@ static int loop_resolve(RadBuilder* b, const RadBuildCtx* ctx, Model& m) {
     L.D = ad->wide();
     if (const char* e = std::getenv("RADIANCE_LOOP_CVEC"); e && !std::strcmp(e, "pass0"))
         L.cvec_in_passes = false;
+    if (say && loop_ablate())
+        fprintf(stderr, "radiance: qwen4exp loop: WARNING: RADIANCE_LOOP_ABLATE=%s leaves parts of "
+                        "the loop out; the model's output is wrong (timing runs only)\n",
+                std::getenv("RADIANCE_LOOP_ABLATE"));
     if (say) {
         rad_note(b, "looped adapter %s: %d passes over layers [%d, %d), coda LoRAs on [%d, %d), "
                     "%zu tensors; control vector %s", path.c_str(), T, L.core_start, L.core_end,
@@ -377,8 +400,10 @@ static void loop_wire(LoopLayer& d, const Layer& lay, int vl, bool proj) {
     d.lay.gdn.loop.fn  = loop_hook_fn; d.lay.gdn.loop.u  = &d;
     d.lay.attn.loop.fn = loop_hook_fn; d.lay.attn.loop.u = &d;
     d.lay.mlp.loop.fn  = loop_hook_fn; d.lay.mlp.loop.u  = &d;
-    d.lay.mlp.router_fused_rows = 0;
-    d.lay.mlp.sh_gated_rows = 0;
+    if (!(loop_ablate() & kLoopAblFuse)) {
+        d.lay.mlp.router_fused_rows = 0;
+        d.lay.mlp.sh_gated_rows = 0;
+    }
     if (vl >= 0) {
         d.lay.gdn.layer = vl;
         d.lay.attn.layer = vl;
@@ -708,6 +733,7 @@ static void loop_hook_fn(const void* u, RadCtx* c, int site, int64_t T, int64_t 
     const LoopLayer& d = *(const LoopLayer*)u;
     const Loop& L = *d.L;
     (void)T;
+    if (loop_ablate() & kLoopAblLora) return;
     const bool dump = L.dump_cur >= 0;
     const int rank = dump ? rad_rank(c) : 0;
     /* One site's shrink, and one of its expands, with the dump around them. */
@@ -774,6 +800,7 @@ static void loop_pass_enter(RadCtx* c, const Loop& L, int p, int64_t T) {
     RAD_ISSUE_N(c, L.op_ent_expand, T,
                 brows(L.b_tent, T), slot, praw2(L.ent_B, RAD_BF16, D, L.R_ent),
                 praw(L.ent_gm[(size_t)(p - 1)], RAD_F32, D), brows(L.b_h, T));
+    if (loop_ablate() & kLoopAblMix) return;
     RAD_ISSUE_N(c, L.op_mix_shrink, T,
                 bcol(L.b_cat, 0, D, T), RAD_NONE, slot,
                 praw2(L.mix_A, RAD_BF16, (int64_t)L.n_core() * L.R_mix, D), brows(L.b_zmix, T));
@@ -782,6 +809,7 @@ static void loop_pass_enter(RadCtx* c, const Loop& L, int p, int64_t T) {
 /* Mix_{p,i}: h = h * (1 + dk) + g * (t_i @ B_i^T), in front of core layer i of pass p. */
 static void loop_mix(RadCtx* c, const Loop& L, const LoopLayer& d, int i, int64_t T) {
     const int64_t D = L.D;
+    if (loop_ablate() & kLoopAblMix) return;
     RAD_ISSUE_N(c, L.op_scale, T, brows(L.b_h, T), praw(d.mix_k1, RAD_F32, D), brows(L.b_h, T));
     RAD_ISSUE_N(c, L.op_mix_expand, T,
                 bcol(L.b_zmix, (int64_t)i * L.R_mix, L.R_mix, T), praw(L.slot0, RAD_I32, T),
