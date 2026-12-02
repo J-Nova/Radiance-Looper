@@ -16,21 +16,27 @@ One clone, one standard Radiance build. The loop is part of the `qwen4exp_fp8` p
 the `loopk` kernel library, both built and placed in `build/radiance_home` like every other plugin
 (`architectures/qwen4exp_fp8.so`, `kernels/loopk.so`).
 
+Build exactly as in [`.github/README.md`](../.github/README.md) step 3 (the one build recipe): clone with full
+history (the separation check needs Radiance 2.4.1, commit `fe12b49a`), set `ROCM` to the folder that holds ROCm
+10.2's `bin/hipcc` (for example `/opt/rocm/core-10.2`), and configure with `-DRAD_WITH_HIP=ON`, gcc-14 and
+`-DRAD_GPU_TARGETS=gfx1201`; the configure output must show `radiance: HIP backend ON`. Do not use a bare
+`./build.sh` with `ROCM_PATH=/opt/rocm`: where `/opt/rocm` has no `bin/hipcc` it builds the host backend only (a
+warning, no error) and the failure shows only when serving. The `baseline-1` release also has a prebuilt build
+(gfx1201, ROCm 10.2); the README's step 3 says how to use it. Then:
+
 ```sh
-git clone -b main https://github.com/adamczhang/Radiance-Looper.git && cd Radiance-Looper   # full history: the separation check needs v2.4.1
-export ROCM_PATH=/opt/rocm                                    # tested with ROCm 10.2, gfx1201 only
-./build.sh                                                    # build for the attached GPUs + fast tests
 export RADIANCE_HOME=$PWD/build/radiance_home
 ```
 
 ## Model and adapter
 
-Neither is in the repository; download both from their authors:
+Neither is in the repository; download both from their authors as in the README's step 4 (the paths below are the
+README's):
 
 ```sh
-hf download StillDeadcode/qwen3.8-next-flash-iqr-v4 --local-dir /models/qwen3.8-next-flash-iqr-v4
+hf download StillDeadcode/qwen3.8-next-flash-iqr-v4 --local-dir ~/models/qwen3.8-next-flash-iqr-v4
 hf download alesha-pro/Looped-Qwen3.8-Flash-Next ckpt_final.safetensors ckpt_final.json \
-    --local-dir /models/Looped-Qwen3.8-Flash-Next
+    --local-dir ~/models/Looped-Qwen3.8-Flash-Next
 ```
 
 The container is the stock IQR-V4 file (Qwen Community License 1.0); the adapter is MIT. Both stay as downloaded.
@@ -53,15 +59,16 @@ Settings are environment variables of the server process (no YAML key reaches a 
 
 ```sh
 export RADIANCE_HOME=$PWD/build/radiance_home
-RADIANCE_LOOP_ADAPTER=/models/Looped-Qwen3.8-Flash-Next/ckpt_final.safetensors \
+RADIANCE_LOOP_ADAPTER=~/models/Looped-Qwen3.8-Flash-Next/ckpt_final.safetensors \
 RADIANCE_LOOP_PASSES=2 \
-build/bin/radiance --config qfn-tp2.yaml
+build/bin/radiance --config ~/models/qfn-looper/qfn-tp2.yaml
 ```
 
-`qfn-tp2.yaml` is an ordinary Radiance config for the container (`tp: 2`, `placement: expert_tiered`); the
-repository's `.github/README.md` has the full TP2 file the results were measured with. For TP4 with every expert
-resident, change `cards` to four cards and set `tp: 4`, `placement: all_vram`, `max-num-seqs: 8`,
-`max-model-len: 131072` (about 7.8 GiB of KV cache a card, 8 sequences at 128K).
+`qfn-tp2.yaml` and `qfn-tp4.yaml` are ordinary Radiance configs for the container; the README's step 6 has both
+files in full, as measured, with every key explained. Both set `scheduler: load-timeout: 900s` (Radiance's default
+is 120 s). TP4 with every expert resident differs from TP2 in `cards` (four), `tp: 4`, `placement: all_vram`,
+`max-model-len: 131072` (about 7.8 GiB of KV cache a card, 8 sequences at 128K) and `host-pool-mib: 4096`; it needs
+four 32 GiB cards.
 
 The server log shows one line a rank when the loop is on (no such line: the stock model is running; check
 `RADIANCE_LOOP_ADAPTER` and `RADIANCE_LOOP_PASSES`):
@@ -95,14 +102,14 @@ The vector is Radiance's shipped `data/vectors/qwen4exp-control-vector.{gguf,jso
   untracked folder inside it fails `loop-separation-check.sh --worktree`):
 
   ```sh
-  mkdir /models/qfn-looper && cd /models/qfn-looper
-  ln -s /models/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad .
+  mkdir -p ~/models/qfn-looper && cd ~/models/qfn-looper
+  ln -s ~/models/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad .
   cp <clone>/data/vectors/qwen4exp-control-vector.gguf qwen3.8-next-flash-iqr-v4.control-vector.gguf
   cp <clone>/data/vectors/qwen4exp-control-vector.json qwen3.8-next-flash-iqr-v4.control-vector.json
   cp <clone>/data/vectors/LICENSE.qwen-community-1.0.txt .
   ```
 
-  The YAML's `model:` then names the symlink (`/models/qfn-looper/qwen3.8-next-flash-iqr-v4.rad`).
+  The YAML's `model:` then names the symlink by its absolute path (`/home/YOU/models/qfn-looper/qwen3.8-next-flash-iqr-v4.rad`).
 - License: the vector is under the Qwen Community License 1.0, not Apache-2.0 (Radiance's `NOTICE`); keep the
   license file with every copy.
 
@@ -121,7 +128,8 @@ The vector is Radiance's shipped `data/vectors/qwen4exp-control-vector.{gguf,jso
 | `plugin/loopk/` | The kernel library: `loop_entry_pre`, `loop_scale_cols`, `loop_lora_site`, `loop_expand` (gfx12 device rows, each with a chained form the engine launches without a barrier where chaining is on; host reference rows that give the same bytes) |
 | `arch/common/rad_loop_hook.h` | The hook type the shared blocks carry |
 | `tools/loop-separation-check.sh` | Keeps all of the above separable from stock Radiance (below) |
-| `.github/README.md` | The GitHub front page (GitHub shows it ahead of Radiance's root `README.md`, which stays stock) |
+| `.github/README.md` | The GitHub front page (GitHub shows it ahead of Radiance's root `README.md`, which stays stock): install, configs, results |
+| `AGENTS.md` | A pointer for coding agents to the two loop docs (the root `README.md` is upstream's) |
 
 Edits to stock files are call sites only, each line marked `LOOP`: the hook member and its calls in
 `rad_block_gdn_q.h`, `rad_block_attn_gated_q.h`, `rad_block_moe_q.h`; the call sites in `qwen4exp_fp8.cpp`; one
@@ -131,7 +139,7 @@ engine-core file (core, runtime, server, abi) is touched.
 ## Tests
 
 ```sh
-cmake -S . -B build -DLOOP_TEST_ADAPTER=<ckpt_final.safetensors> -DLOOP_TEST_GOLDEN=<golden dir>   # on top of your usual configure options
+cmake -S . -B build -DLOOP_TEST_ADAPTER=<ckpt_final.safetensors> -DLOOP_TEST_GOLDEN=<golden dir>   # on top of the README's step 3 options
 cmake --build build
 ctest --preset fast -R loop_               # the graph tests (fast tier)
 ctest --preset gpu -R loop_module_test     # the module test on a card
@@ -145,16 +153,18 @@ without them `loop_module_test` skips.
 
 `tools/loop-separation-check.sh` enforces that the loop stays a plugin that could leave this tree:
 
-1. `git diff <base>..HEAD` (base: the upstream v2.4.1 commit `fe12b49a`) touches only the allowed paths; every line
-   added to a stock file carries a `LOOP` marker; it prints each file's changed-line counts.
-2. `--overlay --stock-home DIR --stock-bin FILE --config YAML` (or `RADIANCE_STOCK=<stock v2.4.1 checkout with a
+1. `git diff <base>..HEAD` (base: Radiance 2.4.1, upstream commit `fe12b49a`) touches only the allowed paths; every
+   line added to a stock file carries a `LOOP` marker; it prints each file's changed-line counts.
+2. `--overlay --stock-home DIR --stock-bin FILE --config YAML` (or `RADIANCE_STOCK=<stock 2.4.1 checkout with a
    build>` in place of the first two): this build's `qwen4exp_fp8.so` and `loopk.so` placed into a copy of an
-   unmodified v2.4.1 home, run by the unmodified v2.4.1 binary, load and serve a request.
+   unmodified Radiance 2.4.1 home, run by the unmodified 2.4.1 binary, load and serve a request. A stock checkout
+   comes from this clone: `git worktree add ../radiance-2.4.1 fe12b49a`, then build it there with the README's step 3
+   commands.
 
 ```sh
 tools/loop-separation-check.sh                # (1) on the commits, no card needed
 tools/loop-separation-check.sh --worktree     # (1) on uncommitted changes and untracked files, before a commit
-RADIANCE_STOCK=/src/radiance-2.4.1 tools/loop-separation-check.sh --overlay --config qfn-tp2.yaml   # (1) + (2)
+RADIANCE_STOCK=../radiance-2.4.1 tools/loop-separation-check.sh --overlay --config ~/models/qfn-looper/qfn-tp2.yaml   # (1) + (2)
 ```
 
 Any `RADIANCE_LOOP_*` variable in the environment reaches the overlay's server, so (2) can run looped. The exit
