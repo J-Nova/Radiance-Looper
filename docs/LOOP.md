@@ -83,7 +83,7 @@ The vector is Radiance's shipped `data/vectors/qwen4exp-control-vector.{gguf,jso
 |---|---|
 | `arch/qwen4exp_fp8/loop/` | The loop module: adapter reader and folds (`loop_adapter.*`), types (`loop_qwen4exp.h`), declare, hooks and the step's layer walk (`loop_qwen4exp.inc.h`) |
 | `arch/qwen4exp_fp8/loop/tests/` | `loop_graph_test` (CPU, fakes), `loop_graph_fingerprint` (no adapter == stock v2.4.1), `loop_module_test` (card), registered by `loop_tests.cmake` |
-| `plugin/loopk/` | The kernel library: `loop_entry_pre`, `loop_scale_cols`, `loop_lora_site`, `loop_expand` (gfx12 device rows, host reference rows that give the same bytes) |
+| `plugin/loopk/` | The kernel library: `loop_entry_pre`, `loop_scale_cols`, `loop_lora_site`, `loop_expand` (gfx12 device rows, each with a chained form the engine launches without a barrier where chaining is on; host reference rows that give the same bytes) |
 | `arch/common/rad_loop_hook.h` | The hook type the shared blocks carry |
 | `tools/loop-separation-check.sh` | Keeps all of the above separable from stock Radiance (below) |
 

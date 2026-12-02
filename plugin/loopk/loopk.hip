@@ -11,9 +11,18 @@
  *
  * loop_lora_site, loop_expand: see the kernels below.
  *
+ * Chained forms (RadKernelChainFn, abi/rad_abi.h): every kernel has a second entry, named
+ * r4dchain_*, whose blocks wait for the launches in front on the queue's counter before their
+ * first read (r4d_chain_wait, which also empties the scalar data cache behind its acquire) and
+ * add one each after their last write (r4d_chain_done), so the engine can drop the packet
+ * processor's barrier between this launch and its neighbours. The launch takes the chained form
+ * where the engine resolved the row with `chain` = 1 and the step has at most 64 rows. Every block
+ * reaches the add exactly once: no body returns early.
+ *
  * No hostcall, no dynamic stack, static LDS only (docs/PLUGIN.md section 5).
  */
 #include "loopk.h"
+#include "../../libr4d/r4d_chain.h"
 
 #include <hip/hip_runtime.h>
 
@@ -41,9 +50,9 @@ struct EntryArgs {
     float    eps;
 };
 
-__global__ __launch_bounds__(256) void loopk_entry_pre_kernel(EntryArgs P) {
-    __shared__ float sa[kThreads];
-    __shared__ float sm[kThreads];
+template <bool CHAIN>
+__device__ __forceinline__ void entry_body(const EntryArgs& P, float* sa, float* sm) {
+    if (CHAIN) r4d_chain_wait();
     const uint32_t t = threadIdx.x;
     const uint32_t s = blockIdx.x, row = blockIdx.y;
     const uint32_t D = P.n * P.hc;
@@ -86,6 +95,17 @@ __global__ __launch_bounds__(256) void loopk_entry_pre_kernel(EntryArgs P) {
         const float s_hat = (u * ws[k]) * rms_a;
         hr[g] = f2bf(av + gs[k] * (s_hat - av));
     }
+    if (CHAIN) r4d_chain_done();
+}
+__global__ __launch_bounds__(256) void loopk_entry_pre_kernel(EntryArgs P) {
+    __shared__ float sa[kThreads];
+    __shared__ float sm[kThreads];
+    entry_body<false>(P, sa, sm);
+}
+__global__ __launch_bounds__(256) void r4dchain_loopk_entry_pre(EntryArgs P) {
+    __shared__ float sa[kThreads];
+    __shared__ float sm[kThreads];
+    entry_body<true>(P, sa, sm);
 }
 
 struct ScaleArgs {
@@ -95,13 +115,19 @@ struct ScaleArgs {
     uint32_t n, x_ld, y_ld;
 };
 
-__global__ __launch_bounds__(256) void loopk_scale_cols_kernel(ScaleArgs P) {
+template <bool CHAIN>
+__device__ __forceinline__ void scale_body(const ScaleArgs& P) {
+    if (CHAIN) r4d_chain_wait();
     const uint32_t k = blockIdx.x * kThreads + threadIdx.x;
-    if (k >= P.n) return;
-    const uint32_t row = blockIdx.y;
-    const uint16_t v = P.x[(size_t)row * P.x_ld + k];
-    P.y[(size_t)row * P.y_ld + k] = P.scale ? f2bf(bf2f(v) * P.scale[k]) : v;
+    if (k < P.n) {
+        const uint32_t row = blockIdx.y;
+        const uint16_t v = P.x[(size_t)row * P.x_ld + k];
+        P.y[(size_t)row * P.y_ld + k] = P.scale ? f2bf(bf2f(v) * P.scale[k]) : v;
+    }
+    if (CHAIN) r4d_chain_done();
 }
+__global__ __launch_bounds__(256) void loopk_scale_cols_kernel(ScaleArgs P) { scale_body<false>(P); }
+__global__ __launch_bounds__(256) void r4dchain_loopk_scale_cols(ScaleArgs P) { scale_body<true>(P); }
 
 
 /* ---------------------------------------------------------------- loop_lora_site
@@ -136,8 +162,9 @@ struct SiteArgs {
     uint32_t n_out, y_f32, wide;      /* wide: bit 0 the shrink, bit 1 + i output i */
 };
 
-template <class Chain>
+template <bool CHAIN>
 __device__ __forceinline__ void site_body(const SiteArgs& P, float* part, float* tv) {
+    if (CHAIN) r4d_chain_wait();
     const uint32_t tid = threadIdx.x, row = blockIdx.x;
     const uint32_t R = P.R, S = P.S;
     {
@@ -220,15 +247,18 @@ __device__ __forceinline__ void site_body(const SiteArgs& P, float* part, float*
             }
         }
     }
+    if (CHAIN) r4d_chain_done();
 }
 
-struct LoopkPlain { static constexpr bool on = false; };
-
-template <class Chain>
 __global__ __launch_bounds__(1024) void loopk_site_kernel(SiteArgs P) {
     __shared__ float part[1024];
     __shared__ __attribute__((aligned(16))) float tv[LOOPK_SITE_MAX_R];
-    site_body<Chain>(P, part, tv);
+    site_body<false>(P, part, tv);
+}
+__global__ __launch_bounds__(1024) void r4dchain_loopk_site(SiteArgs P) {
+    __shared__ float part[1024];
+    __shared__ __attribute__((aligned(16))) float tv[LOOPK_SITE_MAX_R];
+    site_body<true>(P, part, tv);
 }
 
 /* ---------------------------------------------------------------- loop_expand
@@ -249,8 +279,9 @@ struct ExpandArgs {
     uint32_t M, N, R, t_ld, y_ld, y_f32, wide;
 };
 
-template <class Chain>
+template <bool CHAIN>
 __device__ __forceinline__ void expand_body(const ExpandArgs& P, float (*bs)[kXCols], float (*ts)[kXRows]) {
+    if (CHAIN) r4d_chain_wait();
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const uint32_t n0 = blockIdx.x * kXCols, m0 = blockIdx.y * kXRows;
     const bool live = m0 + 4u * (uint32_t)wave < P.M;
@@ -305,10 +336,9 @@ __device__ __forceinline__ void expand_body(const ExpandArgs& P, float (*bs)[kXC
                 for (int c = 0; c < 4; ++c) acc[r][c] = acc[r][c] + tq[r] * bq[c];
         }
     }
-    if (!live) return;
     for (int r = 0; r < 4; ++r) {
         const uint32_t m = m0 + 4u * (uint32_t)wave + (uint32_t)r;
-        if (m >= P.M) continue;
+        if (!live || m >= P.M) continue;
         for (int c = 0; c < 4; ++c) {
             const uint32_t n = n0 + 4u * (uint32_t)lane + (uint32_t)c;
             if (n >= P.N) continue;
@@ -328,13 +358,18 @@ __device__ __forceinline__ void expand_body(const ExpandArgs& P, float (*bs)[kXC
             }
         }
     }
+    if (CHAIN) r4d_chain_done();
 }
 
-template <class Chain>
 __global__ __launch_bounds__(256) void loopk_expand_kernel(ExpandArgs P) {
     __shared__ float bs[kXJ][kXCols];
     __shared__ float ts[kXJ][kXRows];
-    expand_body<Chain>(P, bs, ts);
+    expand_body<false>(P, bs, ts);
+}
+__global__ __launch_bounds__(256) void r4dchain_loopk_expand(ExpandArgs P) {
+    __shared__ float bs[kXJ][kXCols];
+    __shared__ float ts[kXJ][kXRows];
+    expand_body<true>(P, bs, ts);
 }
 
 template <class A>
@@ -346,6 +381,12 @@ int launch1(void (*kernel)(A), dim3 grid, const A& args, RadStream stream) {
 }
 
 bool fits32(int64_t v) { return v >= 0 && v <= 0x7fffffff; }
+
+/* The chained form (RadKernelChainFn): where the engine resolved the row with `chain` = 1, on a
+ * step of at most 64 rows (a taller step's waiting blocks would hold room its predecessor needs). */
+bool want_chain(const RadArgs* a, int64_t rows) {
+    return rad_args_geti_or(a, "chain", 0) != 0 && rows <= 64;
+}
 
 }  /* namespace */
 
@@ -362,7 +403,8 @@ extern "C" int loopk_dev_entry_pre(const RadArgs* a, RadStream stream) {
     P.a_ld = (uint32_t)c.a_ld; P.m_ld = (uint32_t)c.m_ld;
     P.cat_ld = (uint32_t)c.cat_ld; P.h_ld = (uint32_t)c.h_ld;
     P.eps = c.eps;
-    return launch1(loopk_entry_pre_kernel, dim3((uint32_t)c.hc, (uint32_t)c.M), P, stream);
+    return launch1(want_chain(a, c.M) ? r4dchain_loopk_entry_pre : loopk_entry_pre_kernel,
+                   dim3((uint32_t)c.hc, (uint32_t)c.M), P, stream);
 }
 
 extern "C" int loopk_dev_scale_cols(const RadArgs* a, RadStream stream) {
@@ -374,14 +416,15 @@ extern "C" int loopk_dev_scale_cols(const RadArgs* a, RadStream stream) {
     P.x = c.x; P.scale = c.scale; P.y = c.y;
     P.n = (uint32_t)c.n; P.x_ld = (uint32_t)c.x_ld; P.y_ld = (uint32_t)c.y_ld;
     const uint32_t gx = (uint32_t)((c.n + kThreads - 1) / kThreads);
-    return launch1(loopk_scale_cols_kernel, dim3(gx, (uint32_t)c.M), P, stream);
+    return launch1(want_chain(a, c.M) ? r4dchain_loopk_scale_cols : loopk_scale_cols_kernel,
+                   dim3(gx, (uint32_t)c.M), P, stream);
 }
 
 namespace {
 
 bool al16(const void* p) { return ((uintptr_t)p & 15u) == 0; }
 
-int launch_site(const LoopkSiteCall& c, RadStream stream) {
+int launch_site(const LoopkSiteCall& c, bool chain, RadStream stream) {
     if (!fits32(c.x_ld) || !fits32(c.t_ld) || !fits32(c.K) || c.M > 65535) return RAD_E_SHAPE;
     SiteArgs P{};
     P.x = c.x; P.A = c.A; P.t = c.t; P.g = c.g;
@@ -398,12 +441,13 @@ int launch_site(const LoopkSiteCall& c, RadStream stream) {
         if (al16(c.out[o].B) && c.out[o].r % 8 == 0) P.wide |= 2u << o;
     }
     void* params[1] = { (void*)&P };
-    return hipLaunchKernel((const void*)loopk_site_kernel<LoopkPlain>, dim3((uint32_t)c.M),
+    return hipLaunchKernel(chain ? (const void*)r4dchain_loopk_site : (const void*)loopk_site_kernel,
+                           dim3((uint32_t)c.M),
                            dim3(LOOPK_SITE_THREADS), params, 0, (hipStream_t)stream) == hipSuccess
                ? RAD_OK : RAD_E_DEVICE;
 }
 
-int launch_expand(const LoopkSiteCall& c, RadStream stream) {
+int launch_expand(const LoopkSiteCall& c, bool chain, RadStream stream) {
     const LoopkSiteCall::Out& q = c.out[0];
     if (!fits32(c.t_ld) || !fits32(q.N) || !fits32(q.y_ld) || c.M > 65535 * kXRows) return RAD_E_SHAPE;
     ExpandArgs P{};
@@ -413,8 +457,9 @@ int launch_expand(const LoopkSiteCall& c, RadStream stream) {
     P.wide = al16(q.B) && c.R % 8 == 0 ? 1u : 0u;
     void* params[1] = { (void*)&P };
     const dim3 grid((uint32_t)((q.N + kXCols - 1) / kXCols), (uint32_t)((c.M + kXRows - 1) / kXRows));
-    return hipLaunchKernel((const void*)loopk_expand_kernel<LoopkPlain>, grid, dim3(kXThreads), params,
-                           0, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    return hipLaunchKernel(chain ? (const void*)r4dchain_loopk_expand : (const void*)loopk_expand_kernel,
+                           grid, dim3(kXThreads), params, 0, (hipStream_t)stream) == hipSuccess
+               ? RAD_OK : RAD_E_DEVICE;
 }
 
 }  /* namespace */
@@ -422,11 +467,11 @@ int launch_expand(const LoopkSiteCall& c, RadStream stream) {
 extern "C" int loopk_dev_lora_site(const RadArgs* a, RadStream stream) {
     LoopkSiteCall c{};
     const int rc = loopk_site_args(a, &c);
-    return rc != RAD_OK ? rc : launch_site(c, stream);
+    return rc != RAD_OK ? rc : launch_site(c, want_chain(a, c.M), stream);
 }
 
 extern "C" int loopk_dev_expand(const RadArgs* a, RadStream stream) {
     LoopkSiteCall c{};
     const int rc = loopk_expand_args(a, &c);
-    return rc != RAD_OK ? rc : launch_expand(c, stream);
+    return rc != RAD_OK ? rc : launch_expand(c, want_chain(a, c.M), stream);
 }

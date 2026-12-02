@@ -184,7 +184,15 @@ RadTensor vec(void* data, uint32_t dt, int64_t n) {
     return t;
 }
 
+/* With this set, loopk's device rows are launched as the engine launches them where chaining is
+ * on: the parameter `chain` = 1 selects each kernel's chained form (r4dchain_*, loopk.hip). Outside
+ * a recorded pass the backend hands such a kernel a record it does not accept, so it runs without
+ * waiting; the arithmetic is the plain form's and the bounds are the same. */
+bool g_chain = false;
+
 int launch(const RadKernelInfo* k, std::vector<RadTensor> t, std::vector<RadParam> p) {
+    if (g_chain && k->domain == RAD_DOMAIN_DEVICE && !std::strncmp(k->name, "loopk_", 6))
+        p.push_back(RAD_INT("chain", 1));
     RadArgs a{};
     a.t = t.data(); a.n_t = (int)t.size();
     a.p = p.data(); a.n_p = (int)p.size();
@@ -987,8 +995,12 @@ int main(int argc, char** argv) {
     g_slot0.up(std::vector<int32_t>(4096, 0));
     g_ones.up(std::vector<float>(16384, 1.0f));
 
-    test_kernels();
-    test_site_kernels();
+    for (bool chain : { false, true }) {
+        g_chain = chain;
+        if (chain) printf("==== loopk's device rows in their chained forms (chain = 1)\n");
+        test_kernels();
+        test_site_kernels();
+    }
 
     c.D = c.ad->wide();
     c.eh = loopq::entry_static(*c.ad);
@@ -1007,6 +1019,7 @@ int main(int argc, char** argv) {
 
     for (bool fused : { false, true }) {
         g_fused = fused;
+        g_chain = fused;        /* the one-launch forms as a served decode step takes them */
         printf("==== %s\n", fused ? "loopk's one-launch forms (a decode step's)"
                                   : "libr4d's shrink / expand pair (a wide step's)");
         test_entry(c);

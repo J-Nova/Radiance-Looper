@@ -381,3 +381,7 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
 }
 /* Every device kernel touches only its operands. */
 extern "C" int rad_kernel_concurrent(int i) { return i >= 0 && i < LOOPK_N_DEV ? 1 : 0; }
+/* Every device row has a chained form (loopk.hip, r4dchain_*), and each waits in r4d_chain_wait,
+ * which empties the scalar data cache behind its acquire: 2 (RadKernelChainFn). A library that
+ * answered 1 would keep the packet processor's acquire on every chained packet of the engine. */
+extern "C" int rad_kernel_chain(int i) { return i >= 0 && i < LOOPK_N_DEV ? 2 : 0; }
