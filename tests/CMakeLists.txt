@@ -1300,6 +1300,7 @@ if(TARGET rad-kbench AND TARGET libref AND EXISTS ${CMAKE_SOURCE_DIR}/data/kerne
     ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};OMP_WAIT_POLICY=passive")
 endif()
 
+include(${CMAKE_SOURCE_DIR}/arch/qwen4exp_fp8/loop/tests/loop_tests.cmake)   # LOOP: docs/LOOP.md
 # ================================================================== tiers
 #
 # `fast` goes on every test registered above that carries none of slow, gpu, oot, perf, e2e and

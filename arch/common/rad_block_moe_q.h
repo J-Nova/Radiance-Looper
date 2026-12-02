@@ -49,6 +49,7 @@
 
 #include "rad_linear.h"
 #include "rad_block_glm_router.h"
+#include "rad_loop_hook.h"   /* LOOP */
 #include "rad_device.h"
 /* EXL3-V3 experts (exl3i records; plugin/exl3i's moe_exl3_gate_up / moe_exl3_down): the encoding, the op schemas and
  * operand positions. Header-only; one copy in the tree (no vendored twin to keep equal). */
@@ -418,6 +419,7 @@ struct MoeQ {
      * the unmasked select runs when it is null). */
     mutable const int32_t* vl_mask_ = nullptr;
     int    layer = 0;
+    LoopHook loop{};   /* LOOP: rad_loop_hook.h; unset is the stock block */
 
     /* Local expert e's number in the checkpoint (Config::expert_ids). */
     long long gid(int64_t e) const {
@@ -1780,7 +1782,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             RAD_ARCH_TRY(rad_buf_concurrent(b, w.sff.q8));
             RAD_ARCH_TRY(rad_buf_concurrent(b, w.sff.s8));
         }
-        if (!w.sff.q || sh_limit>0 || (sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8)))
+        if (!w.sff.q || sh_limit>0 || (sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8)) || loop.want_sff_x /* LOOP */)
             RAD_ARCH_TRY(rad_buf_concurrent(b, w.sff.x));
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.sout));
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.sgate));
@@ -1796,7 +1798,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         /* An int8 down projection fed the int8 pair reads no bf16 plane, so none is written. */
         gq_sh.fuse_clamped = c.swiglu_quant != 0;
         RAD_ARCH_TRY(gq_sh.declare(b, g, w.sgu, w.sff, c.n_ff_shared, c.situ ? "situ" : "silu",
-                                   c.rows, sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8),
+                                   c.rows, (sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8)) || loop.want_sff_x /* LOOP */,
                                    false, sh_limit, c.swiglu_step != 0));
         /* An IQR gate_up between the rotated int8 trunk's fed pairs folds SwiGLU and the rotating
          * quantiser into its epilogue, to 16 rows: one launch a layer less than the pair, which
@@ -2192,6 +2194,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     else
         RAD_ISSUE_N(c_, op_router, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_router),
                     brow_slice(w.logits, r0, rows, ne_all));
+    loop.at(c_, kLoopFfnRouter, T, r0, rows);    /* LOOP */
     /* topk + scatter fused, or the pair. In the fused op `w.ids` is an output. */
     if (rfused || sfused) {
         /* the fused router wrote all five */
@@ -2274,6 +2277,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
     if (!c.expert_exl3i) gq_exp.step(c_, w.egu, rows * k, 0, rows * k);   /* EXL3-V3: inside gate_up */
+    loop.at(c_, kLoopFfnSgu, T, r0, rows);       /* LOOP */
     if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
     /* The shared arm's down projection in front of the routed down GEMM on a step of
      * [sh_down_first_lo, sh_down_first_hi] rows. Behind it (below) the two still run together,
@@ -2330,6 +2334,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                     brows(w.sorted, rows * k), poff, brows(w.edn, rows * k));
     }
     if (shared && !sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+    loop.at(c_, kLoopFfnDown, T, r0, rows);      /* LOOP */
     /* The calibration tap reads the GEMMs' operands and writes nothing they touch, so it does not
      * change the model's output. */
     if (op_gram_gu && !calib_done) {

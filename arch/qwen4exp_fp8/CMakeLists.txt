@@ -8,3 +8,4 @@ if(NOT COMMAND rad_add_plugin)
 endif()
 
 rad_add_plugin(qwen4exp_fp8 architectures SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/qwen4exp_fp8.cpp)
+target_sources(qwen4exp_fp8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/loop/loop_adapter.cpp)   # LOOP: docs/LOOP.md

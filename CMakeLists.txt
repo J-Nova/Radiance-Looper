@@ -338,6 +338,7 @@ add_subdirectory(arch)
 add_subdirectory(plugin/spechub)
 # glm: GLM-5.3-Flash's own fused kernels, ops only glm5next issues where a library declares them.
 add_subdirectory(plugin/glm)
+add_subdirectory(plugin/loopk)   # LOOP: the looped qwen4exp adapter's kernels (docs/LOOP.md)
 # EXL3-V3: exl3i, the gfx1201 kernel library for the trellis linears and token tables (left out
 # without a gfx1201 target; its host tests build either way), exl3quant, the `exl3i` quantiser that
 # imports EXL3-V3 levels, and the architectures qwen35_exl3 and gemma4_exl3. plugin/exl3import is

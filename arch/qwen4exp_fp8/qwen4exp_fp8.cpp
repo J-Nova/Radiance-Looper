@@ -157,6 +157,7 @@ struct Layer {
     rad_op       op_pf_router_v = 0;
 };
 
+#include "loop/loop_qwen4exp.h"   /* LOOP: the looped adapter's types (docs/LOOP.md) */
 struct Model {
     Names          nm{""};
     Geom           g{};
@@ -275,9 +276,11 @@ struct Model {
     VisionTower vit{};
     MediaRows   mrows{};
 
+    Loop        loop;     /* LOOP: off (the default) is the stock model */
 };
 
 static Model g_model[MAX_SLOTS];
+#include "loop/loop_qwen4exp.inc.h"   /* LOOP: the loop's declare and step */
 
 /* The n-gram table's row count, by prime search.
  *
@@ -341,6 +344,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * same rank (every rebuild, every test case) otherwise overwrites the pointer and leaks the
      * pin. The copy is read only by a step's memcpys, and no step runs across a declare. */
     if (m.pipe_cu_h) rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+    loop_release(m);                  /* LOOP: and the last declare's adapter upload */
     m = Model{};
     m.nm = Names(ctx->scope ? ctx->scope : "");
     Names& nm = m.nm;
@@ -813,6 +817,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
+    RAD_ARCH_TRY(loop_resolve(b, ctx, m));   /* LOOP: whether this declare loops */
     /* ---- buffers. */
     const int64_t q_dim    = g.q_dim();
     const int64_t kv_dim   = g.kv_dim();
@@ -832,7 +837,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* Only where the blocks issue their own all-reduce at a step wider than a pass: at two
          * ranks the gated residual's fused write takes every step's (ar_exact_write_rows), so such
          * a step runs serially. */
-        m.pipe_on = m.span_on && g.world > 1 && ar_exact_write_rows(g) < g.max_tok;
+        m.pipe_on = m.span_on && g.world > 1 && ar_exact_write_rows(g) < g.max_tok && !m.loop.on; /* LOOP */
         /* --prefill-span-pass step, where a spanned step runs serially: nothing there needs the
          * routed pass to be a piece (the pipelined step overlaps a piece's pass with the other
          * piece's all-reduce, and keeps them), and a pass over the whole step reads each expert's
@@ -1333,6 +1338,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         lay.mlp.ar_out_take = lay.hc_ffn.ar_take();
         lay.mlp.hr_in = fcfg.rotate != 0;
+        lay.mlp.loop.want_sff_x = m.loop.touches(l);   /* LOOP: the down LoRA reads sff.x */
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, false, false, kArNone,
                                      lay.hc_ffn.op_ar_write != 0));
         /* The write behind the block takes its gather where it can, declared after the block so
@@ -1643,6 +1649,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The vision tower, last: an encoder pass issues nothing else, so its activations share the
      * arena with every buffer above. Its weight groups start past every text layer and the MTP
      * head. */
+    RAD_ARCH_TRY(loop_declare(b, ctx, m));   /* LOOP: the passes, after every layer is final */
     if (m.media) RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64));
     return RAD_OK;
 }
@@ -1877,8 +1884,9 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
     /* The pass's first full-attention layer with an indexer makes what every such layer shares of
      * its step (QsaIndexer::step, `first`). */
     bool qsa_first = true;
-    for (int64_t li = 0; li < (int64_t)m.layers.size(); ++li) {
-        const Layer& l = m.layers[(size_t)li];
+    for (LoopWalk lw(c, batch, m); lw.next();) {   /* LOOP: the layers, and each extra pass's */
+        const int64_t li = lw.li;                    /* LOOP */
+        const Layer& l = lw.layer();                 /* LOOP */
         /* Before the attention connection reads the stream, which is where the reference puts it. */
         if (li == m.ple_layer) m.ple.step(c, batch);
         /* A checkpoint inside the step (RadBatch::ckpt_cut) cuts the reads' pieces there. */

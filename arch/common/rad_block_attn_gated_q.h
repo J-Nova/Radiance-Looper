@@ -20,6 +20,7 @@
 #define RAD_BLOCK_ATTN_GATED_Q_H
 
 #include "rad_linear.h"
+#include "rad_loop_hook.h"   /* LOOP */
 
 #include <cstring>
 
@@ -58,6 +59,7 @@ struct AttnGatedQ {
     Wire        w{};
     int         layer = 0;
     rad_kvgroup kv    = 0;
+    LoopHook    loop{};      /* LOOP: rad_loop_hook.h; unset is the stock block */
     int64_t     n_rot = 0;
     /* The KV page in tokens; 0 means RAD_KV_BLOCK (16). Qwen4-Exp's QSA selects 4-token blocks,
      * and a page of 4 turns the selected set into a paged block table, so no new attention kernel
@@ -729,6 +731,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         kp.step(c, w.h, w.k,  T);
         vp.step(c, w.h, w.v,  T);
     }
+    loop.at(c, kLoopAttnIn, T, 0, T);   /* LOOP */
     /* The out projection's weight, read beside the prologue and the attention (op_pf_o). */
     prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o, o.w, T);
 
@@ -981,6 +984,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     if (side && !gated) side->at(2);
 
     o.step(c, w.attn, w.h.x, T);
+    loop.at(c, kLoopAttnOut, T, 0, T);  /* LOOP */
     if (own_ar && op_ar && !ar_taken(g, T, ar_out, ar_out_take))
         RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
     if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h.x, T), brows(w.x, T));

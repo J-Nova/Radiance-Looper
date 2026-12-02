@@ -35,6 +35,7 @@
 #define RAD_BLOCK_GDN_Q_H
 
 #include "rad_linear.h"
+#include "rad_loop_hook.h"   /* LOOP */
 
 #include <cmath>
 #include <cstring>
@@ -105,6 +106,7 @@ struct GdnQ {
     Wire        w{};
     int         layer = 0;
     rad_kvgroup kv_state = 0, kv_conv = 0;
+    LoopHook    loop{};      /* LOOP: rad_loop_hook.h; unset is the stock block */
 
     rad_weight w_norm = 0, w_ab = 0, w_conv = 0;
     /* The input was normed and quantised by the caller; this block declares no norm. */
@@ -507,6 +509,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         in.step(c, w.h, w.in.x, T);
         RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
     }
+    loop.at(c, kLoopGdnIn, T, 0, T);    /* LOOP */
 
     /* Each path runs over its own run of sequences. The step is sorted decode-first: decode rows
      * are sequences [0, D) with tokens [0, DT), prefill chunks are [D, S) with the rest. A pure
@@ -676,6 +679,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     }
 
     out.step(c, w.o, w.h.x, T);
+    loop.at(c, kLoopGdnOut, T, 0, T);   /* LOOP */
     if (own_ar && op_ar && !ar_taken(g, T, ar_out, ar_out_take))
         RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
     if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h.x, T), brows(w.x, T));
