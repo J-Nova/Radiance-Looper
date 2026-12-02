@@ -54,7 +54,7 @@ done
 
 # ---------------------------------------------------------------- (a) the diff
 # Paths the loop owns outright (new files; any content).
-own_re='^(arch/qwen4exp_fp8/loop/|plugin/loopk/|arch/common/rad_loop_hook\.h$|docs/LOOP\.md$|docs/LOOP-DEVELOPMENT\.md$|tools/loop-separation-check\.sh$)'
+own_re='^(arch/qwen4exp_fp8/loop/|plugin/loopk/|arch/common/rad_loop_hook\.h$|docs/LOOP\.md$|tools/loop-separation-check\.sh$)'
 # Stock files the loop may touch with marked lines only.
 stock_files=(
   arch/common/rad_block_gdn_q.h
