@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -202,6 +203,7 @@ int launch(const RadKernelInfo* k, std::vector<RadTensor> t, std::vector<RadPara
 
 const RadKernelInfo *k_entry = nullptr, *k_scale = nullptr, *k_entry_ref = nullptr, *k_scale_ref = nullptr;
 const RadKernelInfo *k_shrink = nullptr, *k_expand = nullptr, *k_shrink_s = nullptr, *k_expand_s = nullptr;
+const RadKernelInfo *k_expand_mm = nullptr;     /* timed only */
 const RadKernelInfo *k_site = nullptr, *k_apply = nullptr, *k_site_ref = nullptr, *k_apply_ref = nullptr;
 /* The cases below run twice: over libr4d's shrink / expand pair (a wide step's form) and, with
  * this set, over loopk's one-launch forms (a decode step's). */
@@ -940,6 +942,136 @@ void test_sites(Ctx& c) {
            "%.3g (bound 1e-3)\n", worst);
 }
 
+/* ---------------------------------------------------------------- the wide step's forms
+ *
+ * What a step of more than 64 rows issues (loop_qwen4exp.h, kLoopWideRows): a stacked site's
+ * output one run of columns at a time, each against its module's own rank block of t, which must
+ * give the padded expand's bytes; and a mixer as one tiled loop_expand, which must give the host
+ * row's bytes and stay within a bf16 ulp of the row's largest value of loop_scale_cols +
+ * lora_expand (one rounding against two). The times are informative (launches back to back on one stream). */
+void test_wide_forms() {
+    printf("== the wide step's forms: per-module expands on column views, the mixer in one launch\n");
+    struct Run { int64_t col0, N, j0; };
+    struct Sh { const char* name; int64_t R, N; std::vector<Run> runs; };
+    const int64_t r = 16;
+    const Sh shs[] = {
+        { "delta net in.x",   64, 8192, { { 0, 5120, 0 }, { 5120, 3072, 16 } } },
+        { "delta net a|b",    64, 48,   { { 0, 24, 32 }, { 24, 24, 48 } } },
+        { "attention q|gate", 48, 6144, { { 0, 6144, 0 } } },
+        { "attention k",      48, 256,  { { 0, 256, 16 } } },
+        { "router",           48, 512,  { { 0, 512, 0 } } },
+        { "shared gate_up",   48, 768,  { { 0, 384, 16 }, { 384, 384, 32 } } },
+        { "odd runs",         64, 1037, { { 0, 5, 48 }, { 5, 1001, 0 }, { 1006, 31, 16 } } },
+    };
+    auto time_us = [&](int reps, const std::function<void()>& f) {
+        rad_stream_sync(g_s);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < reps; ++i) f();
+        rad_stream_sync(g_s);
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
+    };
+    for (const Sh& sh : shs)
+        for (int64_t M : { (int64_t)65, (int64_t)200, (int64_t)2048 }) {
+            const int64_t t_ld = 64, y_ld = sh.N + 3;
+            std::vector<uint16_t> Bc((size_t)(sh.N * r)), Bp((size_t)(sh.N * sh.R), 0), y((size_t)(M * y_ld));
+            std::vector<float> t((size_t)(M * t_ld));
+            for (auto& v : Bc) v = rad_f32_to_bf16(rnd_normal(0.02f));
+            for (auto& v : y) v = rad_f32_to_bf16(rnd_normal(1.0f));
+            for (auto& v : t) v = rnd_normal(1.0f);
+            for (const Run& u : sh.runs)
+                for (int64_t n = u.col0; n < u.col0 + u.N; ++n)
+                    for (int64_t j = 0; j < r; ++j)
+                        Bp[(size_t)(n * sh.R + u.j0 + j)] = Bc[(size_t)(n * r + j)];
+            Dev dBc, dBp, dt;
+            dBc.up(Bc); dBp.up(Bp); dt.up(t);
+            for (uint32_t ydt : { (uint32_t)RAD_BF16, (uint32_t)RAD_F32 }) {
+                const int64_t es = ydt == RAD_F32 ? 4 : 2;
+                Dev y1, y2;
+                if (ydt == RAD_F32) { const std::vector<float> yf = from_bf(y); y1.up(yf); y2.up(yf); }
+                else { y1.up(y); y2.up(y); }
+                auto padded = [&] { expand(k_expand, dt.p, t_ld, M, sh.R, dBp, sh.N, g_ones.p, y1.p, ydt, y_ld); };
+                auto runs = [&] {
+                    for (const Run& u : sh.runs)
+                        launch(k_expand, { mat((float*)dt.p + u.j0, RAD_F32, M, r, t_ld), vec(g_slot0.p, RAD_I32, M),
+                                           mat((uint16_t*)dBc.p + u.col0 * r, RAD_BF16, u.N, r),
+                                           vec(g_ones.p, RAD_F32, u.N),
+                                           mat((char*)y2.p + u.col0 * es, ydt, M, u.N, y_ld) },
+                               { RAD_INT("M", M), RAD_INT("N", u.N), RAD_INT("R", r), RAD_INT("S", 1),
+                                 RAD_STR("dtype", ydt == RAD_F32 ? "f32" : "bf16") });
+                };
+                padded(); runs();
+                const std::vector<uint8_t> a = y1.down<uint8_t>(), b2 = y2.down<uint8_t>();
+                size_t nd = 0;
+                for (size_t i = 0; i < a.size(); i += (size_t)es) nd += std::memcmp(&a[i], &b2[i], (size_t)es) != 0;
+                char tag[160];
+                std::snprintf(tag, sizeof tag, "wide %s M %lld %s: runs == padded (bytes)", sh.name, (long long)M,
+                              ydt == RAD_F32 ? "f32" : "bf16");
+                bound(tag, (double)nd, 0);
+                if (M == 2048 && ydt == RAD_BF16) {
+                    const double tp = time_us(20, padded), tr = time_us(20, runs);
+                    printf("  %-16s M 2048: %zu run(s) %.0f us (padded, rank %lld: %.0f us)\n", sh.name,
+                           sh.runs.size(), tr, (long long)sh.R, tp);
+                }
+            }
+        }
+    /* The mixer. */
+    {
+        const int64_t N = 10240, R = 128;
+        std::vector<uint16_t> Bm((size_t)(N * R));
+        std::vector<float> gv((size_t)N), kv((size_t)N);
+        for (auto& v : Bm) v = rad_f32_to_bf16(rnd_normal(0.02f));
+        for (auto& v : gv) v = rnd_normal(0.3f);
+        for (auto& v : kv) v = 1.0f + rnd_normal(0.05f);
+        Dev dB, dg, dk;
+        dB.up(Bm); dg.up(gv); dk.up(kv);
+        for (int64_t M : { (int64_t)65, (int64_t)200, (int64_t)2048 }) {
+            const int64_t t_ld = 16 * R;                 /* a column view of the stacked zmix */
+            std::vector<uint16_t> y((size_t)(M * N));
+            std::vector<float> t((size_t)(M * t_ld));
+            for (auto& v : y) v = rad_f32_to_bf16(rnd_normal(1.0f));
+            for (auto& v : t) v = rnd_normal(1.0f);
+            Dev dt, y1, y2;
+            dt.up(t); y1.up(y); y2.up(y);
+            float* tv = (float*)dt.p + 5 * R;
+            auto pair = [&] {
+                launch(k_scale, { mat(y1.p, RAD_BF16, M, N), vec(dk.p, RAD_F32, N), mat(y1.p, RAD_BF16, M, N) },
+                       { RAD_INT("M", M), RAD_INT("n", N), RAD_STR("dtype", "bf16") });
+                expand(k_expand, tv, t_ld, M, R, dB, N, dg.p, y1.p, RAD_BF16);
+            };
+            auto one = [&] { apply(k_apply, tv, t_ld, M, R, dB.p, N, dg.p, dk.p, y2.p, RAD_BF16); };
+            pair(); one();
+            const std::vector<uint16_t> a = y1.down<uint16_t>(), b2 = y2.down<uint16_t>();
+            char tag[160];
+            if (M <= 200) {
+                std::vector<uint16_t> hy = y;
+                apply(k_apply_ref, t.data() + 5 * R, t_ld, M, R, Bm.data(), N, gv.data(), kv.data(), hy.data(), RAD_BF16);
+                std::snprintf(tag, sizeof tag, "wide mixer M %lld: loop_expand device == host", (long long)M);
+                bound(tag, (double)(std::memcmp(hy.data(), b2.data(), hy.size() * 2) != 0), 0);
+            }
+            const Err e = err(from_bf(b2), from_bf(a), M);
+            std::snprintf(tag, sizeof tag, "wide mixer M %lld: one launch vs the pair, row-relative", (long long)M);
+            bound(tag, e.rel, 1.0 / 128.0);
+            if (M == 2048) {
+                const double tp = time_us(10, pair), to = time_us(10, one);
+                printf("  mixer            M 2048: one launch %.0f us (loop_scale_cols + lora_expand %.0f us); "
+                       "%zu of %zu values differ, max rel(row) %.3g\n", to, tp, e.n_diff, a.size(), e.rel);
+                /* What is left of a wide step's adapter time, for the notes: the mixers' stacked
+                 * shrink, and libr4d's WMMA expand (t rounded to bf16: not issued) on this shape. */
+                Dev dx, dA, dz;
+                dx.up(std::vector<uint16_t>((size_t)(M * 2 * N), rad_f32_to_bf16(0.5f)));
+                dA.up(std::vector<uint16_t>((size_t)(16 * R * N), rad_f32_to_bf16(0.01f)));
+                dz.alloc(M * 16 * R * 4);
+                const double ts = time_us(10, [&] { shrink(k_shrink, dx.p, 2 * N, M, N, dA, 16 * R, dz.p, 16 * R); });
+                printf("  mixers' shrink   M 2048: K %lld R %lld %.0f us\n", (long long)N, (long long)(16 * R), ts);
+                if (k_expand_mm) {
+                    const double tm = time_us(10, [&] { expand(k_expand_mm, tv, t_ld, M, R, dB, N, dg.p, y1.p, RAD_BF16); });
+                    printf("  (libr4d's lora_expand_mm on the mixer's shape: %.0f us)\n", tm);
+                }
+            }
+        }
+    }
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -977,6 +1109,7 @@ int main(int argc, char** argv) {
     k_expand = r4d.row("lora_expand_tiled");
     k_shrink_s = r4d.row("lora_shrink_scalar");
     k_expand_s = r4d.row("lora_expand_scalar");
+    k_expand_mm = r4d.row("lora_expand_mm_wmma");
     if (!k_entry || !k_scale || !k_entry_ref || !k_scale_ref || !k_shrink || !k_expand || !k_shrink_s ||
         !k_expand_s || !k_site || !k_apply || !k_site_ref || !k_apply_ref) {
         printf("a kernel row is missing\n");
@@ -989,6 +1122,7 @@ int main(int argc, char** argv) {
 
     test_kernels();
     test_site_kernels();
+    test_wide_forms();
 
     c.D = c.ad->wide();
     c.eh = loopq::entry_static(*c.ad);

@@ -24,8 +24,15 @@
  *
  * A LoRA site is one launch (loopk's loop_lora_site; the feed-forward's two hooks: a site that
  * also writes `t`, then a loop_expand) on a step of at most Loop::fused_rows rows. A wider step
- * (prefill) issues libr4d's lora_shrink / lora_expand pair for every site, and loop_scale_cols +
- * lora_expand for a mixer: those are tiled for many rows.
+ * issues libr4d's lora_shrink / lora_expand pair for every site, and loop_scale_cols + lora_expand
+ * for a mixer: those are tiled for many rows.
+ *
+ * A step of more than kLoopWideRows rows (prefill) takes the pair in its wide form, where the
+ * expands are most of the adapter's time: a stacked site's output is expanded one module at a
+ * time, each run of columns against its own module's rank block of `t` (LoopExpand::run; the
+ * zero-padded B makes every column pay for the whole stacked rank), and a mixer is one tiled
+ * loop_expand (no separate pass over the stream for the scale). The site expands give the padded
+ * form's bytes; the mixer rounds once, as it does on a decode step.
  *
  * Nothing here exists when the adapter is absent or T is 1: `on` is false, declare adds no group
  * binding, buffer or op, and the step issues the stock program.
@@ -70,7 +77,23 @@ struct LoopExpand {
     const uint16_t* Bc = nullptr;
     const int32_t*  seg = nullptr;
     int64_t rc = 0;
+    /* For a wide step (kLoopWideRows): the output as runs of columns that each read one module's
+     * rank block, columns [j0, j0 + rw) of `t`, against that module's own B [N, rw]. n_run 0: the
+     * site is one module, or the form is off, and the padded expand above is issued. */
+    struct Run {
+        rad_op  op = 0;
+        int64_t col0 = 0, N = 0, j0 = 0;
+        const uint16_t* B = nullptr;        /* device, bf16, [N, rw] */
+    };
+    int     n_run = 0;
+    Run     run[4];
+    int64_t rw = 0;
 };
+
+/* A step of more rows than this takes the wide forms (RADIANCE_LOOP_PREFILL, default on). */
+constexpr int64_t kLoopWideRows = 64;
+/* ...and only an output of at least this many columns is expanded in runs. */
+constexpr int64_t kLoopWideMinCols = 128;
 
 /* One LoRA site: a lora_shrink of the projection(s)' shared plain input against the stacked A
  * [R, K], then one expand per output buffer (their B zero-padded over the stacked rank). */
@@ -132,6 +155,10 @@ struct Loop {
      * RADIANCE_LOOP_FUSED_ROWS, default 64; 0: never). */
     rad_op  op_mix_apply = 0;
     int64_t fused_rows = 64;
+    /* The wide step's forms (kLoopWideRows): whether the sites' and the mixers' are issued, and
+     * the mixer's loop_expand declared for every height. */
+    bool    wide = true, wide_mix = true;
+    rad_op  op_mix_wide = 0;
 
     /* The rank's device allocation and the arrays in it. */
     void*   dev = nullptr;
