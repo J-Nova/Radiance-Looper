@@ -16,6 +16,22 @@ authors, alesha-pro or Qwen.
 - **Agents**: start with this file, then [`docs/LOOP.md`](../docs/LOOP.md). The root `README.md` is upstream
   Radiance's and knows nothing of the loop.
 
+## The exact model
+
+Every result here was measured with these files and no others. The download step (step 4) pins the same revisions.
+
+| | Base model | Container (weights) | Loop adapter |
+|---|---|---|---|
+| Repository | [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | [StillDeadcode/qwen3.8-next-flash-iqr-v4](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4) | [alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) |
+| Revision | `812d96e10a0dd82b69d749e68693698cf6c36daa` (not downloaded; the container is made from it) | `679c943216e5a33da5f458b5da378586219e874b` | `6dd1db3e9e66ae80e29cfc816f604cc0960e0cec` |
+| Files | — | `qwen3.8-next-flash-iqr-v4.rad`, 121,678,372,864 bytes (113.3 GiB) | `ckpt_final.safetensors`, 280,990,961 bytes (268 MB), and `ckpt_final.json` (839 bytes) |
+| sha256 | — | `25aff8c950f4b823bc8b77c8184ed48827cb47058ffce08ae2c83b12e021fea0` | `021b46c882468bd623b81a887ebd3ed2dcbc4c3a00a53e1ebb3b7c1d21230602` (`.safetensors`) |
+| What it is | `Qwen4ExpForConditionalGeneration`: 48 layers, hidden size 2,560, 512 routed experts with 10 active per token, an n-gram embedding layer, an MTP head and a vision tower; 262,144-token context | Radiance's IQR-V4 quantisation of the bf16 checkpoint (arch `qwen4exp`, recipe `qwen4exp-iqr-v4.recipe` in the same repository): 4-bit rotated trellis/codebook routed experts, ten protected experts in bf16, a trunk of 5-bit trellis and rotated int8 linears, an int8 `lm_head`, the MTP head (depth 3, the speculator) and the bf16 vision tower | Checkpoint format version 3, training step 200, stage `flash_stage2_rlvr`: loops core layers 16–31 (`core_start` 16, `core_end` 32), trained at 4 passes (`num_passes`, up to 8), `gated_workspace` mixer of rank 128, entry rank 128, LoRA rank 16 on routing and output projections and the MoE router, coda LoRA on 8 layers |
+
+The model name is **Qwen3.8-Flash-Next**; StillDeadcode's repository and file spell it `qwen3.8-next-flash`. Both
+name the same model. Check the downloads with `sha256sum` against the table before reporting results; the container
+alone takes about a minute to hash.
+
 ## What works
 
 Every cell is from a recorded test on 4x Radeon AI PRO R9700; nothing here is claimed beyond what was measured.
@@ -139,10 +155,16 @@ the files elsewhere.
 
 ```sh
 hf download StillDeadcode/qwen3.8-next-flash-iqr-v4 \
+    --revision 679c943216e5a33da5f458b5da378586219e874b \
     --local-dir ~/models/qwen3.8-next-flash-iqr-v4            # 113 GiB
 hf download alesha-pro/Looped-Qwen3.8-Flash-Next ckpt_final.safetensors ckpt_final.json \
+    --revision 6dd1db3e9e66ae80e29cfc816f604cc0960e0cec \
     --local-dir ~/models/Looped-Qwen3.8-Flash-Next             # 268 MB
+sha256sum ~/models/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad \
+          ~/models/Looped-Qwen3.8-Flash-Next/ckpt_final.safetensors   # compare with "The exact model"
 ```
+
+Newer revisions of either repository may work, but the results here are for the pinned ones.
 
 ### 5. Make the model folder
 
