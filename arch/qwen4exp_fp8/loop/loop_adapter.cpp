@@ -22,18 +22,23 @@ namespace {
  * Enough for a safetensors header and the adapter's sidecar: objects, arrays, strings, numbers,
  * true / false / null. Values are kept as a tree; no escapes beyond the common ones are decoded
  * (tensor names are plain ASCII). */
+struct JMember;
 struct JVal {
     enum Kind { Null, Bool, Num, Str, Arr, Obj } kind = Null;
     bool   b = false;
     double num = 0;
     std::string str;
     std::vector<JVal> arr;
-    std::vector<std::pair<std::string, JVal>> obj;
-    const JVal* find(const char* key) const {
-        for (const auto& kv : obj) if (kv.first == key) return &kv.second;
-        return nullptr;
-    }
+    /* std::vector of a still-incomplete type is allowed (C++17); std::pair<std::string, JVal> is
+     * not, and clang + libstdc++ reject it (GitHub issue #1). Members keep the file's key order. */
+    std::vector<JMember> obj;
+    const JVal* find(const char* key) const;
 };
+struct JMember { std::string first; JVal second; };
+inline const JVal* JVal::find(const char* key) const {
+    for (const auto& kv : obj) if (kv.first == key) return &kv.second;
+    return nullptr;
+}
 
 struct JParser {
     const char* p; const char* e;
@@ -80,7 +85,7 @@ struct JParser {
                 ws();
                 if (p >= e || *p != ':') { ok = false; break; }
                 ++p;
-                v.obj.emplace_back(std::move(k), val(depth + 1));
+                v.obj.push_back(JMember{std::move(k), val(depth + 1)});
                 ws();
                 if (p < e && *p == ',') { ++p; continue; }
                 if (p < e && *p == '}') { ++p; break; }
