@@ -1897,7 +1897,10 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         /* The indexer runs first, since the attention reads its selection. The block's input is
          * already normed and quantised by the connection (`ext_in`), so `w.h` is final. */
         if (l.full) {
-            const int use = l.attn.qsa_use(batch);
+            int use = l.attn.qsa_use(batch);                          /* LOOP: not const */
+            /* LOOP: a looped pass above the bound reads pass 0's QSA selection
+             * (RADIANCE_LOOP_QSA_SELECT_ONCE; approximate, docs/LOOP.md). */
+            if (lw.pass >= 1 && use == kQsaSelect && loop_qsa_once(l, batch)) use = kQsaUnread;  /* LOOP */
             /* At decode heights within the exactness bound nothing of the layer reads the
              * indexer's keys or tail (they are for later steps), so only the projection stays in
              * front, beside the attention's own, and the three launches behind it ride behind the
@@ -1999,6 +2002,10 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
     if (!c || !batch) return 0;
     if (batch->enc) return 1;
     Model& m = g_model[rad_slot(c)];
+    /* LOOP: with the exit gate on a pass's issue stream is decided from that step's own metrics
+     * LOOP: (every pass, or none), which no key describes: unkey it, so the engine issues every
+     * LOOP: pass live instead of replaying a recording (docs/LOOP.md, "Adaptive loop exit"). */
+    if (m.loop.exit_on) return 0;   /* LOOP */
     /* Which side of the indexer's exactness bound the step is on by the attention group's exact
      * host bound, by which the full-attention layers and the indexer decide whether the step
      * needs scores (AttnGatedQ::qsa_within, qsa_exact_host). The core's key holds only the

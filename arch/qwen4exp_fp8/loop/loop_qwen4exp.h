@@ -50,6 +50,7 @@
 #include <vector>
 
 #include <dlfcn.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "loop_adapter.h"
@@ -131,6 +132,16 @@ struct LoopLayer {
     Layer    lay;
 };
 
+/* The exit gate's slot (RADIANCE_LOOP_EXIT, loop_qwen4exp.inc.h): one step's sequence identity
+ * and the wide stream's norm it left for the next step's gate to read. */
+enum { kLoopExitSlots = 4, kLoopExitMaxSeqs = 64 };
+struct LoopExitSlot {
+    int64_t step;                       /* the batch step the copies were issued for */
+    int32_t n_tok, n_seq, phase;
+    int32_t ids[kLoopExitMaxSeqs];      /* RadBatch::seq_ids: the card each sequence runs in */
+    int32_t ctx[kLoopExitMaxSeqs];      /* RadBatch::ctx_lens: its context before that step */
+};
+
 struct Loop {
     bool on = false;
     int  T = 1;
@@ -173,6 +184,66 @@ struct Loop {
 
     std::vector<std::vector<LoopLayer>> pass;       /* [T-1][n_core] */
     std::vector<LoopLayer> coda;                    /* [n_coda] */
+
+    /* ---- the exit gate (RADIANCE_LOOP_EXIT, docs/LOOP.md). Off unless asked for: a container
+     * keeps the stock T-pass program by default.
+     *
+     * A step's decision is taken from the PREVIOUS step's metrics, so nothing on the step path
+     * waits: loop_exit_begin (the walk's constructor) copies this step's sequence identity to
+     * pinned host, and the gate at the end of pass 0 issues loop_row_norm over this step's wide
+     * stream and its anchor, copies the pair to pinned host, and records an event. Three slots,
+     * so a step reads the last step's while it writes its own; a slot whose event has not
+     * completed is not read (no exit that step).
+     *
+     * An exit is STICKY for a sequence. Passes p >= 1 write their own KV groups, so a step that
+     * skips them leaves those positions unwritten, and running a later pass for that sequence
+     * would read them. A sequence that skips once keeps skipping until its card runs a new
+     * sequence (its context length goes backwards). */
+    int     exit_on = 0;                /* RADIANCE_LOOP_EXIT (default 0: every pass stays) */
+    /* `mutable` with the gate's state below: RADIANCE_LOOP_EXIT_CTL can change tau and the measure
+     * between steps, and the walk that polls it holds the Loop const. */
+    /* RADIANCE_LOOP_EXIT_REL: rel < tau exits; < 0 never; >= 1e8 always. The default is the
+     * measured shipping operating point (with the margin measure below): on the 20-problem
+     * LiveCodeBench sweep it skipped 26.3 % of steps with 17/20 answers byte-identical to the
+     * ungated run, at +7.3 % throughput over its own no-exit control (+2.4 % over no gate at all).
+     * The useful window is narrow and workload-dependent (there 0.15 exited 0 % and 0.27 exited
+     * 85 %), so a deployment re-calibrates it: the sweep's never-exiting probe arm plus the
+     * per-sequence minima of its margins give the percentiles to pick from. */
+    mutable double exit_tau = 0.253;
+    /* RADIANCE_LOOP_EXIT_MARGIN=1 measures the passes' MARGINAL effect (||h_last - h_pass0|| /
+     * ||h_pass0||) instead of the anchor's (||h_pass0 - anchor|| / ||anchor||): the anchor measure
+     * is the core layers' total effect on the stream, which on this model is O(1) at every step
+     * and so never crosses a small tau, while the margin is what "another pass would add little"
+     * actually means. Default 1 -- the shipped measure; =0 opts back into the anchor. */
+    mutable int exit_margin = 1;
+    /* RADIANCE_LOOP_EXIT_CTL: a file a harness rewrites between arms, so one boot serves a whole
+     * tau sweep (the arms then share a server and differ only in tau). It holds "tau <value>" and
+     * "measure anchor|margin" lines; a change is picked up on the next step. Unset: tau and the
+     * measure are the environment's for the run's life. */
+    char    exit_ctl[512] = {0};
+    mutable long long exit_ctl_mtime = -1;   /* the control file as of the last read */
+    mutable long long exit_ctl_size = -1;
+    rad_buf b_prev = 0;                 /* [max_tok, D] bf16: pass 0's output, the margin's base */
+    rad_op  op_snap = 0;                /* h -> b_prev (loop_scale_cols without a scale) */
+    rad_buf b_norm = 0;                 /* [max_tok, 2] f32: loop_row_norm's output this step */
+    rad_op  op_norm = 0;
+    int64_t exit_max_tok = 0;
+    LoopExitSlot* exit_h = nullptr;     /* [3] pinned host: one slot a step */
+    float*        exit_sums = nullptr;  /* [3][max_tok][2] f32 pinned: the norm outputs */
+    RadEvent exit_ev[kLoopExitSlots]{};      /* the slot's identity + sums copies are done */
+    RadEvent exit_ev_id[kLoopExitSlots]{};   /* the slot's identity copy alone is done */
+    /* The gate's own state. `mutable`, as the dump's is: the walk that calls it holds the Loop
+     * const, and every field here is touched by the rank's own thread alone. */
+    mutable int64_t exit_last_step = -1;   /* the step the previous gate ran on (-1: none yet) */
+    mutable int  exit_last_slot = -1;      /* ... and the slot its copies went to */
+    mutable int  exit_cur_slot = -1;       /* this step's slot (a gate counter, not the step
+                                            * number: a drafter's passes advance it by more) */
+    mutable uint64_t exit_seq = 0;         /* trunk steps the gate has begun */
+    mutable int exit_sealed = 0;        /* a skip has happened: a hole may exist somewhere */
+    mutable int exit_holed[kLoopExitMaxSeqs]{};     /* per card: a step skipped while present */
+    mutable int32_t exit_card_ctx[kLoopExitMaxSeqs]{}; /* per card: its sequence's last context */
+    mutable int64_t exit_steps = 0, exit_skips = 0; /* steps the gate saw, and steps it skipped */
+    mutable FILE* exit_log = nullptr;      /* RADIANCE_LOOP_EXIT_DUMP, one line a step */
 
     /* Whether the adapter puts a LoRA on layer l (a core layer in a pass, or a coda layer). */
     bool touches(int64_t l) const { return on && l >= core_start && l < core_end + n_coda; }

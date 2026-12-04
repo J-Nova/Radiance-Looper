@@ -1,6 +1,6 @@
 /* plugin/loopk/loopk.h -- the looped Qwen4-Exp adapter's own ops, as a kernel library beside libr4d.
  *
- * Four ops. Two are elementwise or a per-row reduction over the wide residual stream (hc streams
+ * Five ops. Three are elementwise or a per-row reduction over the wide residual stream (hc streams
  * of n, 4 x 2560 on Qwen3.8-Flash-Next); two are the adapter's low-rank products at a decode
  * step's height, one launch a site (a wide step issues the stock `lora_shrink` / `lora_expand`).
  *
@@ -26,6 +26,10 @@
  *                     g) and the cross-pass mixer (both; one rounding where loop_scale_cols +
  *                     lora_expand round twice).
  *                     Both take their sums in a fixed order (loopk.hip), the same on the host row.
+ *   loop_row_norm     out[r] = [sum_k (h[r,k] - anchor[r,k])^2, sum_k anchor[r,k]^2] (f32, one
+ *                     row a block, the sums in a fixed order). The loop's exit gate reads it:
+ *                     rel = sqrt(out[r][0]) / (sqrt(out[r][1]) + eps) is how far pass 0 moved the
+ *                     wide stream away from the anchor, per row.
  *
  * Device rows for gfx12 and a host reference row each (rad_kernel_reference). Schemas, rows and
  * argument readers: loopk.cpp. Launches: loopk.hip (device), ref_loopk.cpp (host).
@@ -36,7 +40,7 @@
 
 #include <cstdint>
 
-enum { LOOPK_N_OPS = 4 };
+enum { LOOPK_N_OPS = 5 };
 enum { LOOPK_SITE_OUTS = 3, LOOPK_SITE_MAX_R = 128, LOOPK_SITE_THREADS = 1024 };
 
 /* Strides in elements. */
@@ -58,6 +62,17 @@ struct LoopkScaleCall {
     uint16_t*       y;        /* [M, n] bf16, may alias x */
     int64_t M, n;
     int64_t x_ld, y_ld;
+};
+
+/* loop_row_norm: one row a block, the two sums of squares the loop's exit gate reads. A row's
+ * columns are summed as 256 strided partials combined pairwise (loopk.hip), so the host row's
+ * bytes equal the device row's. */
+struct LoopkNormCall {
+    const uint16_t* h;        /* [M, n] bf16 */
+    const uint16_t* anchor;   /* [M, n] bf16 */
+    float*          out;      /* [M, 2] f32: column 0 sum (h - anchor)^2, column 1 sum anchor^2 */
+    int64_t M, n;
+    int64_t h_ld, a_ld, o_ld;
 };
 
 /* loop_lora_site (x set) and loop_expand (x null, t read). */
@@ -90,14 +105,17 @@ RadKernelInfo loopk_row(int op, RadLaunchFn launch, const char* name, int domain
 
 int loopk_entry_args(const RadArgs* a, LoopkEntryCall* out);
 int loopk_scale_args(const RadArgs* a, LoopkScaleCall* out);
+int loopk_norm_args(const RadArgs* a, LoopkNormCall* out);
 int loopk_site_args(const RadArgs* a, LoopkSiteCall* out);
 int loopk_expand_args(const RadArgs* a, LoopkSiteCall* out);
 
 int loopk_ref_entry_pre(const RadArgs* a, RadStream s);
 int loopk_ref_scale_cols(const RadArgs* a, RadStream s);
+int loopk_ref_row_norm(const RadArgs* a, RadStream s);
 int loopk_ref_lora_site(const RadArgs* a, RadStream s);
 int loopk_ref_expand(const RadArgs* a, RadStream s);
 extern "C" int loopk_dev_lora_site(const RadArgs* a, RadStream s);
 extern "C" int loopk_dev_expand(const RadArgs* a, RadStream s);
 extern "C" int loopk_dev_entry_pre(const RadArgs* a, RadStream s);
 extern "C" int loopk_dev_scale_cols(const RadArgs* a, RadStream s);
+extern "C" int loopk_dev_row_norm(const RadArgs* a, RadStream s);

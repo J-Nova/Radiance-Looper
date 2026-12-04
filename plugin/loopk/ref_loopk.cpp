@@ -28,7 +28,41 @@ float sumsq_blockwise(const uint16_t* x, int64_t n) {
     return p[0];
 }
 
+/* loopk.hip's norm_body, a row at a time: the two sums over the same strided partials. */
+void diffsq_blockwise(const uint16_t* h, const uint16_t* a, int64_t n, float* d_out, float* a_out) {
+    float pd[kThreads], pa[kThreads];
+    for (int t = 0; t < kThreads; ++t) {
+        float accd = 0.0f, acca = 0.0f;
+        for (int64_t k = t; k < n; k += kThreads) {
+            const float hv = rad_bf16_to_f32(h[k]);
+            const float av = rad_bf16_to_f32(a[k]);
+            const float d = hv - av;
+            accd = accd + d * d;
+            acca = acca + av * av;
+        }
+        pd[t] = accd;
+        pa[t] = acca;
+    }
+    for (int s = kThreads / 2; s > 0; s >>= 1)
+        for (int i = 0; i < s; ++i) { pd[i] = pd[i] + pd[i + s]; pa[i] = pa[i] + pa[i + s]; }
+    *d_out = pd[0];
+    *a_out = pa[0];
+}
+
 }  /* namespace */
+
+int loopk_ref_row_norm(const RadArgs* a, RadStream) {
+    LoopkNormCall c{};
+    const int rc = loopk_norm_args(a, &c);
+    if (rc != RAD_OK) return rc;
+    for (int64_t r = 0; r < c.M; ++r) {
+        float d = 0.0f, s = 0.0f;
+        diffsq_blockwise(c.h + (size_t)r * c.h_ld, c.anchor + (size_t)r * c.a_ld, c.n, &d, &s);
+        c.out[(size_t)r * 2] = d;
+        c.out[(size_t)r * 2 + 1] = s;
+    }
+    return RAD_OK;
+}
 
 int loopk_ref_entry_pre(const RadArgs* a, RadStream) {
     LoopkEntryCall c{};

@@ -108,6 +108,57 @@ __global__ __launch_bounds__(256) void r4dchain_loopk_entry_pre(EntryArgs P) {
     entry_body<true>(P, sa, sm);
 }
 
+/* loop_row_norm: one block of 256 threads a row, the same reduction as entry_pre's two sums. */
+struct NormArgs {
+    const uint16_t* h;
+    const uint16_t* anchor;
+    float*          out;
+    uint32_t n, h_ld, a_ld;
+};
+
+template <bool CHAIN>
+__device__ __forceinline__ void norm_body(const NormArgs& P, float* sd, float* sa) {
+    if (CHAIN) r4d_chain_wait();
+    const uint32_t t = threadIdx.x;
+    const uint32_t row = blockIdx.x;
+    const uint16_t* hr = P.h + (size_t)row * P.h_ld;
+    const uint16_t* ar = P.anchor + (size_t)row * P.a_ld;
+
+    float acc_d = 0.0f, acc_a = 0.0f;
+    for (uint32_t k = t; k < P.n; k += kThreads) {
+        const float hv = bf2f(hr[k]);
+        const float av = bf2f(ar[k]);
+        const float d = hv - av;
+        acc_d = acc_d + d * d;
+        acc_a = acc_a + av * av;
+    }
+    sd[t] = acc_d;
+    sa[t] = acc_a;
+    __syncthreads();
+    for (uint32_t st = kThreads / 2; st > 0; st >>= 1) {
+        if (t < st) {
+            sd[t] = sd[t] + sd[t + st];
+            sa[t] = sa[t] + sa[t + st];
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
+        P.out[(size_t)row * 2] = sd[0];
+        P.out[(size_t)row * 2 + 1] = sa[0];
+    }
+    if (CHAIN) r4d_chain_done();
+}
+__global__ __launch_bounds__(256) void loopk_row_norm_kernel(NormArgs P) {
+    __shared__ float sd[kThreads];
+    __shared__ float sa[kThreads];
+    norm_body<false>(P, sd, sa);
+}
+__global__ __launch_bounds__(256) void r4dchain_loopk_row_norm(NormArgs P) {
+    __shared__ float sd[kThreads];
+    __shared__ float sa[kThreads];
+    norm_body<true>(P, sd, sa);
+}
+
 struct ScaleArgs {
     const uint16_t* x;
     const float*    scale;
@@ -405,6 +456,18 @@ extern "C" int loopk_dev_entry_pre(const RadArgs* a, RadStream stream) {
     P.eps = c.eps;
     return launch1(want_chain(a, c.M) ? r4dchain_loopk_entry_pre : loopk_entry_pre_kernel,
                    dim3((uint32_t)c.hc, (uint32_t)c.M), P, stream);
+}
+
+extern "C" int loopk_dev_row_norm(const RadArgs* a, RadStream stream) {
+    LoopkNormCall c{};
+    const int rc = loopk_norm_args(a, &c);
+    if (rc != RAD_OK) return rc;
+    if (!fits32(c.h_ld) || !fits32(c.a_ld) || !fits32(c.n) || c.M > 65535) return RAD_E_SHAPE;
+    NormArgs P{};
+    P.h = c.h; P.anchor = c.anchor; P.out = c.out;
+    P.n = (uint32_t)c.n; P.h_ld = (uint32_t)c.h_ld; P.a_ld = (uint32_t)c.a_ld;
+    return launch1(want_chain(a, c.M) ? r4dchain_loopk_row_norm : loopk_row_norm_kernel,
+                   dim3((uint32_t)c.M), P, stream);
 }
 
 extern "C" int loopk_dev_scale_cols(const RadArgs* a, RadStream stream) {

@@ -23,6 +23,32 @@
  *   RADIANCE_LOOP_PREFILL   "0" or "off": a step of more than 64 rows keeps the padded expands and
  *                           the mixer's loop_scale_cols + lora_expand (default: the wide forms,
  *                           loop_qwen4exp.h). "sites" / "mixer": only that one of the two forms.
+ *   RADIANCE_LOOP_QSA_SELECT_ONCE  "1": a looped pass above the QSA exactness bound reads pass 0's
+ *                           selection instead of scoring again (loop_qsa_once; APPROXIMATE).
+ *   RADIANCE_LOOP_EXIT      "1": the exit gate ("the exit gate" below). A step whose pass 0 barely
+ *                           moved the wide stream skips passes 1..T-1; the coda then reads pass
+ *                           0's `h`. Default off: the stock T-pass program.
+ *   RADIANCE_LOOP_EXIT_REL  the gate's tau, default 0.253 -- the measured shipping operating point
+ *                           for the margin measure below (26.3 % of steps skipped, 17/20 answers
+ *                           byte-identical to the ungated run, +7.3 % over its own no-exit control).
+ *                           The window is narrow and workload-dependent, so a deployment
+ *                           re-calibrates it. < 0 never exits (the T=2 identity check); >= 1e8
+ *                           always does (with ABLATE=lora, a run that must match T=1).
+ *   RADIANCE_LOOP_EXIT_CTL  a file holding "tau <value>" and "measure anchor|margin" lines, read
+ *                           again whenever its stamp moves: a harness changes tau between arms of a
+ *                           sweep without a boot each. Unset: tau and the measure are the
+ *                           environment's for the run's life.
+ *   RADIANCE_LOOP_EXIT_MARGIN  default "1": the measure is the passes' MARGINAL effect,
+ *                           ||h_last - h_pass0|| / (||h_pass0|| + eps), instead of the anchor's
+ *                           ||h_pass0 - anchor|| / (||anchor|| + eps). The anchor measure is the
+ *                           core layers' total effect, O(1) at every step on this model, so a small
+ *                           tau never fires -- measured 0 of 6408 steps at the old 0.02 default,
+ *                           which made "the gate on, tau unset" a pure loss (nothing exited, and
+ *                           the gate still unkeys the pass tape). "0" opts back into the anchor.
+ *                           Costs one buffer of the wide stream (max_tok x D bf16).
+ *   RADIANCE_LOOP_EXIT_DUMP a directory: one line a step (step, rows, sequences, the largest rel,
+ *                           whether a live sequence has a hole, the decision, tau), so a harness
+ *                           counts the exit fraction without a rebuild.
  *   RADIANCE_LOOP_ABLATE    debugging, timing only (THE OUTPUT IS WRONG): a comma list of
  *                           "lora" (the blocks' hooks issue nothing), "fuse" (with lora: the pass
  *                           and coda layers keep the fused router and shared gate_up), "mix" (no
@@ -54,6 +80,22 @@ static int loop_ablate() {
     return v;
 }
 
+/* RADIANCE_LOOP_QSA_SELECT_ONCE: a looped pass above the QSA exactness bound reads pass 0's
+ * selection instead of scoring again. A step's first full-attention layer is in pass 0, and
+ * QsaIndexer::step's kQsaOnce rule already reuses one selection within a pass; above the bound
+ * every QSA layer issues its own query, score and select, so a T-pass step pays T x 4 of them (4
+ * core layers). Forcing the pass layers to kQsaUnread leaves them reading the selection the last
+ * scoring layer wrote -- pass 0's, and its LAST layer's at that. APPROXIMATE by construction: pass
+ * 0's query chooses for pass p's, so a token-divergence rate and paired accuracy must be reported,
+ * never identity. A streamed group's resolve rewrites the selection every step, so it keeps its
+ * own scoring. Read once. */
+static bool loop_qsa_once(const Layer& l, const RadBatch* batch) {
+    static const bool on = loop_env_int("RADIANCE_LOOP_QSA_SELECT_ONCE", 0) != 0;
+    if (!on) return false;
+    const RadKVGroupBatch* kvb = kv_batch(batch, l.attn.kv);
+    return kvb && !kvb->stream;
+}
+
 /* <home> of <home>/architectures/<this plugin>.so, or "" where the loader gives no path. */
 static std::string loop_plugin_home() {
     Dl_info di{};
@@ -78,11 +120,14 @@ static std::string loop_adapter_path() {
     return access(p.c_str(), R_OK) == 0 ? p : "";
 }
 
+static void loop_exit_close(Loop& L);      /* "the exit gate" below */
+
 /* The rank's upload of the last declare, freed before declare resets the Model (declare runs on the
  * rank's thread with its device bound, and no step runs across a declare). */
 static void loop_release(Model& m) {
     if (m.loop.dev) rad_dev_free(m.loop.dev, RAD_MEM_DEVICE);
     m.loop.dev = nullptr;
+    loop_exit_close(m.loop);      /* the exit gate's pinned slots, events and log */
 }
 
 /* Reads the settings and the adapter's header and decides whether this build loops. Runs early in
@@ -148,6 +193,34 @@ static int loop_resolve(RadBuilder* b, const RadBuildCtx* ctx, Model& m) {
         const bool off = !std::strcmp(e, "0") || !std::strcmp(e, "off");
         L.wide = !off && std::strcmp(e, "mixer") != 0;
         L.wide_mix = !off && std::strcmp(e, "sites") != 0;
+    }
+    /* The exit gate (RADIANCE_LOOP_EXIT, "the exit gate" below). Off by default: the stock T-pass
+     * program is what a container serves unless the operator asks for the gate. */
+    L.exit_on = loop_env_int("RADIANCE_LOOP_EXIT", 0) != 0;
+    L.exit_margin = loop_env_int("RADIANCE_LOOP_EXIT_MARGIN", 1) != 0;
+    if (const char* e = std::getenv("RADIANCE_LOOP_EXIT_REL"); e && *e) {
+        char* end = nullptr;
+        const double v = std::strtod(e, &end);
+        if (end && *end == '\0') L.exit_tau = v;
+    }
+    if (say && L.exit_on) {
+        rad_note(b, "looped adapter: exit gate on: measure %s, tau %g",
+                 L.exit_margin ? "margin" : "anchor", L.exit_tau);
+        /* A configuration that can only lose: the anchor measure is the core layers' total effect,
+         * O(1) at every step on this model (measured p50 2.45), so a small tau exits nothing --
+         * while the gate still unkeys the pass tape and costs ~4.6 %. Say so instead of serving it
+         * silently. */
+        if (!L.exit_margin && L.exit_tau < 1.0)
+            fprintf(stderr, "radiance: qwen4exp loop: WARNING: the anchor measure is O(1) on this "
+                            "model, so tau %g exits nothing while the gate still costs its tape; "
+                            "RADIANCE_LOOP_EXIT_MARGIN=1 (the default) with "
+                            "RADIANCE_LOOP_EXIT_REL=0.253 is the measured operating point\n",
+                    L.exit_tau);
+    }
+    if (const char* e = std::getenv("RADIANCE_LOOP_EXIT_CTL"); e && *e) {
+        std::snprintf(L.exit_ctl, sizeof L.exit_ctl, "%s", e);
+        if (say) rad_note(b, "looped adapter: exit gate controlled live by %s (tau %g to start)",
+                          L.exit_ctl, L.exit_tau);
     }
     if (say && loop_ablate())
         fprintf(stderr, "radiance: qwen4exp loop: WARNING: RADIANCE_LOOP_ABLATE=%s leaves parts of "
@@ -611,6 +684,16 @@ static int loop_declare(RadBuilder* b, const RadBuildCtx* ctx, Model& m) {
     L.b_tent   = decl_b(b, nm.f("loop_tent"),   RAD_F32, {Tm, L.R_ent}, RAD_BUF_PERSIST);
     L.b_t      = decl_b(b, nm.f("loop_t"),      RAD_F32, {Tm, L.t_pitch}, RAD_BUF_PERSIST);
     if (!L.b_anchor || !L.b_cat || !L.b_zmix || !L.b_tent || !L.b_t) return RAD_E_INVAL;
+    /* The exit gate's per-row sums (RADIANCE_LOOP_EXIT; "the exit gate" above), and — with the
+     * margin measure — pass 0's output to compare the last pass against. */
+    if (L.exit_on) {
+        L.b_norm = decl_b(b, nm.f("loop_exit_norm"), RAD_F32, {Tm, 2}, RAD_BUF_PERSIST);
+        if (!L.b_norm) return RAD_E_INVAL;
+        if (L.exit_margin) {
+            L.b_prev = decl_b(b, nm.f("loop_exit_prev"), g.act_dtype, {Tm, D}, RAD_BUF_PERSIST);
+            if (!L.b_prev) return RAD_E_INVAL;
+        }
+    }
 
     /* ---- the loop's own ops. */
     L.op_entry_pre = rw(b, RAD_OP(b, "loop_entry_pre",
@@ -627,6 +710,38 @@ static int loop_declare(RadBuilder* b, const RadBuildCtx* ctx, Model& m) {
                          RAD_PARAMS(RAD_RANGE("M", 1, Tm), RAD_INT("n", D), RAD_STR("dtype", g.dtype)),
                          RAD_NOWEIGHTS),
                    {L.b_h}, {L.b_anchor});
+    if (L.exit_on) {
+        if (!rad_op_declared(b, "loop_row_norm")) {
+            fprintf(stderr, "radiance: qwen4exp loop: RADIANCE_LOOP_EXIT is set, but the loaded "
+                            "loopk library does not declare loop_row_norm\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (g.max_seqs > kLoopExitMaxSeqs) {
+            fprintf(stderr, "radiance: qwen4exp loop: RADIANCE_LOOP_EXIT tracks one flag a sequence "
+                            "and this deployment allows %lld (--max-num-seqs); the gate caps at "
+                            "%d\n", (long long)g.max_seqs, (int)kLoopExitMaxSeqs);
+            return RAD_E_UNSUPPORTED;
+        }
+        /* The second operand is whatever the measure compares `h` against: the anchor (the core's
+         * input) or, with the margin measure, pass 0's output. */
+        const rad_op norm = RAD_OP(b, "loop_row_norm",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, Tm), RAD_INT("n", D)),
+                                   RAD_NOWEIGHTS);
+        if (L.exit_margin) {
+            /* Pass 0's output, for the last pass to be measured against (the anchor's own copy). */
+            L.op_snap = rw(b, RAD_OP(b, "loop_scale_cols",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, Tm), RAD_INT("n", D),
+                                            RAD_STR("dtype", g.dtype)),
+                                 RAD_NOWEIGHTS),
+                           {L.b_h}, {L.b_prev});
+            L.op_norm = rw(b, norm, {L.b_h, L.b_prev}, {L.b_norm});
+            if (!L.op_snap || !L.op_norm) return RAD_E_UNSUPPORTED;
+        } else {
+            L.op_norm = rw(b, norm, {L.b_h, L.b_anchor}, {L.b_norm});
+            if (!L.op_norm) return RAD_E_UNSUPPORTED;
+        }
+        L.exit_max_tok = Tm;
+    }
     LoopBuild B;
     B.b = b; B.m = &m;
     B.blob.dry = ctx->shape_probe != 0;
@@ -763,13 +878,42 @@ static int loop_declare(RadBuilder* b, const RadBuildCtx* ctx, Model& m) {
         return RAD_E_DEVICE;
     }
     for (const auto& f : B.blob.fix) *f.first = (const char*)L.dev + f.second;
+    /* The exit gate's pinned slots and events (RADIANCE_LOOP_EXIT; "the exit gate" above). */
+    if (L.exit_on) {
+        L.exit_h = (LoopExitSlot*)rad_dev_alloc((int64_t)sizeof(LoopExitSlot) * kLoopExitSlots,
+                                                RAD_MEM_HOST_PINNED);
+        L.exit_sums = (float*)rad_dev_alloc((int64_t)sizeof(float) * 2 * Tm * kLoopExitSlots,
+                                            RAD_MEM_HOST_PINNED);
+        bool gate_ok = L.exit_h && L.exit_sums;
+        for (int i = 0; i < kLoopExitSlots && gate_ok; ++i)
+            gate_ok = rad_event_create(&L.exit_ev[i]) == RAD_OK &&
+                      rad_event_create(&L.exit_ev_id[i]) == RAD_OK;
+        if (!gate_ok) {
+            fprintf(stderr, "radiance: qwen4exp loop: rank %d: could not set up the exit gate's "
+                            "pinned slots and events\n", g.rank);
+            loop_exit_close(L);
+            return RAD_E_DEVICE;
+        }
+        std::memset(L.exit_h, 0, sizeof(LoopExitSlot) * kLoopExitSlots);
+        std::memset(L.exit_sums, 0, sizeof(float) * 2 * (size_t)Tm * kLoopExitSlots);
+        for (int i = 0; i < kLoopExitSlots; ++i) L.exit_h[i].step = -1;
+        for (int i = 0; i < kLoopExitMaxSeqs; ++i) { L.exit_holed[i] = 0; L.exit_card_ctx[i] = -1; }
+        if (const char* d = std::getenv("RADIANCE_LOOP_EXIT_DUMP"); d && *d) {
+            char path[1024];
+            std::snprintf(path, sizeof path, "%s/loop_exit_r%d.log", d, g.rank);
+            L.exit_log = std::fopen(path, "w");
+            if (L.exit_log)
+                std::fprintf(L.exit_log, "# step n_tok n_seq max_rel any_holed skip tau\n");
+        }
+    }
     /* The one load line the server log shows (rad_note is printed only under --debug-graph). */
     fprintf(stderr, "radiance: qwen4exp loop: rank %d: adapter %s, T=%d, layers [%d, %d) + coda "
-                    "[%d, %d), %.1f MiB on the card, control vector %s\n", g.rank,
+                    "[%d, %d), %.1f MiB on the card, control vector %s%s\n", g.rank,
             L.path.c_str(), L.T, L.core_start, L.core_end, L.core_end, L.core_end + L.n_coda,
             (double)L.dev_bytes / (1024.0 * 1024.0),
             L.cvec_in_passes ? "after every pass (RADIANCE_LOOP_CVEC=all)"
-                             : "after pass 0 only (RADIANCE_LOOP_CVEC=pass0)");
+                             : "after pass 0 only (RADIANCE_LOOP_CVEC=pass0)",
+            L.exit_on ? ", exit gate on" : "");
     rad_note(b, "looped adapter: rank %d holds %.1f MiB of it on the card; %d extra pass(es) bind "
                 "%d layers again in the KV groups", g.rank,
              (double)L.dev_bytes / (1024.0 * 1024.0), L.T - 1, (L.T - 1) * nc);
@@ -852,6 +996,221 @@ static void loop_dump_begin(const Loop& L, const Geom& g, const RadBatch* batch)
                      (long long)L.D, (int)batch->phase, L.T);
         std::fclose(f);
     }
+}
+
+/* ============================== the exit gate ==============================
+ *
+ * RADIANCE_LOOP_EXIT=1 turns on the per-step exit gate: a step whose pass 0 barely moved the wide
+ * stream -- rel = ||h - anchor|| / (||anchor|| + eps) below RADIANCE_LOOP_EXIT_REL (default 0.02)
+ * -- skips passes 1 .. T-1 entirely, and the coda reads pass 0's `h`: the stock graph plus the
+ * coda's LoRAs, at one pass's cost. RADIANCE_LOOP_EXIT_REL < 0 never exits (the T=2 identity
+ * check), >= 1e8 always does (with RADIANCE_LOOP_ABLATE=lora, a run that must match T=1 token for
+ * token). RADIANCE_LOOP_EXIT_DUMP=<dir> writes one line a step, so a harness can count the exit
+ * fraction without a rebuild.
+ *
+ * The decision is the PREVIOUS step's, because this step's metrics are not on the host yet and
+ * reading them would wait on the card: loop_exit_begin copies this step's sequence identity
+ * (RadBatch::seq_ids, ctx_lens) to pinned host as the walk starts, and the gate at the end of
+ * pass 0 issues loop_row_norm over `h` and the anchor, copies the pair to pinned host, and records
+ * an event. A slot whose event has not completed is never read, so a step that cannot see its
+ * predecessor's metrics simply runs every pass.
+ *
+ * An exit is STICKY for a sequence: passes p >= 1 write their own KV groups, so the positions of a
+ * skipped step are unwritten for every p >= 1, and running a later pass for that sequence would
+ * read them. The gate therefore remembers, per sequence card, that it has skipped, and drops that
+ * memory only when the card's context length goes backwards (a new sequence on that card). Once
+ * any live sequence has skipped, the step cannot run passes at all, so it skips too.
+ *
+ * What this is not: the spec's logit-margin term (the LM head runs after the coda), and a
+ * per-row mask (the pass layers' block bodies write `h` themselves, so masking a row's LoRA and
+ * mixer deltas cannot hold its `h`). docs/LOOP.md records both. */
+
+static void loop_exit_close(Loop& L) {
+    for (int i = 0; i < kLoopExitSlots; ++i) {
+        if (L.exit_ev[i]) rad_event_destroy(L.exit_ev[i]);
+        if (L.exit_ev_id[i]) rad_event_destroy(L.exit_ev_id[i]);
+        L.exit_ev[i] = L.exit_ev_id[i] = nullptr;
+    }
+    if (L.exit_h) rad_dev_free(L.exit_h, RAD_MEM_HOST_PINNED);
+    if (L.exit_sums) rad_dev_free(L.exit_sums, RAD_MEM_HOST_PINNED);
+    L.exit_h = nullptr;
+    L.exit_sums = nullptr;
+    if (L.exit_log) std::fclose(L.exit_log);
+    L.exit_log = nullptr;
+    L.exit_on = 0;
+    L.exit_last_step = -1;
+    L.exit_last_slot = -1;
+    L.exit_steps = L.exit_skips = 0;
+    L.exit_sealed = 0;
+    for (int i = 0; i < kLoopExitMaxSeqs; ++i) { L.exit_holed[i] = 0; L.exit_card_ctx[i] = -1; }
+}
+
+/* The walk's constructor: this step's sequence identity to pinned host. */
+static void loop_exit_begin(RadCtx* c, const Loop& L, const RadBatch* batch) {
+    if (!L.exit_on || !batch) return;
+    const int64_t n_seq = batch->n_seq;
+    if (n_seq <= 0 || n_seq > kLoopExitMaxSeqs || !batch->seq_ids) return;
+    const int s = (int)(L.exit_seq++ % kLoopExitSlots);
+    L.exit_cur_slot = s;
+    LoopExitSlot& h = L.exit_h[s];
+    /* A slot the copies did not reach keeps step = -1: the gate never reads it. */
+    h.step = -1;
+    h.n_tok = (int32_t)batch->n_tok;
+    h.n_seq = (int32_t)n_seq;
+    h.phase = (int32_t)batch->phase;
+    RadStream st = rad_stream(c);
+    if (rad_memcpy_async(h.ids, batch->seq_ids, (int64_t)n_seq * 4, st) < 0) return;
+    if (batch->ctx_lens && rad_memcpy_async(h.ctx, batch->ctx_lens, (int64_t)n_seq * 4, st) < 0)
+        return;
+    if (rad_event_record(L.exit_ev_id[s], st) == 0) h.step = batch->step;
+}
+
+/* This step's metrics for the next step's gate: `loop_row_norm` over `h` and `other`, the pinned
+ * copy and the event; the slot becomes the previous one. A slot whose copy did not land is
+ * invalidated (an unrecorded event reads as complete, so the step number is what stops the next
+ * gate from reading it). */
+static void loop_exit_leave(RadCtx* c, const Loop& L, const RadBatch* batch, int64_t T,
+                            rad_buf other) {
+    const int cur = L.exit_cur_slot;
+    if (cur < 0 || cur >= kLoopExitSlots) return;
+    RadStream st = rad_stream(c);
+    RAD_ISSUE_N(c, L.op_norm, T, brows(L.b_h, T), brows(other, T), brows(L.b_norm, T));
+    float* dst = L.exit_sums + (size_t)cur * (size_t)L.exit_max_tok * 2;
+    if (rad_memcpy_async(dst, rad_buf_ptr(c, L.b_norm), T * 2 * 4, st) != 0 ||
+        rad_event_record(L.exit_ev[cur], st) != 0)
+        L.exit_h[cur].step = -1;
+    L.exit_last_step = batch->step;
+    L.exit_last_slot = cur;
+}
+
+/* RADIANCE_LOOP_EXIT_CTL: pick up a tau (and measure) the harness changed between arms, so a sweep
+ * needs one boot rather than one a tau. A step costs one `stat` -- microseconds against the step's
+ * milliseconds -- and the file is read only when its stamp moves. The file is a harness's, not the
+ * engine's: a line it cannot parse is ignored, and a missing file leaves the run as it was.
+ *
+ * A tau change needs no other state touched: the pending metric is a value, and the new tau is
+ * simply what it is compared against. A measure change does: the pending value was computed from
+ * the other measure's buffers and means something else under the new one, so it is dropped (the
+ * next step runs its passes rather than deciding from a value it cannot interpret). */
+static void loop_exit_ctl_poll(const Loop& L) {
+    if (!L.exit_ctl[0]) return;
+    struct stat st;
+    if (::stat(L.exit_ctl, &st) != 0) return;
+    /* Nanoseconds, not seconds: a harness that flips tau between two arms of a test does it inside
+     * one second, and the size alone would miss an edit that keeps the length. */
+    const long long stamp = (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+    if (stamp == L.exit_ctl_mtime && (long long)st.st_size == L.exit_ctl_size) return;
+    L.exit_ctl_mtime = stamp;
+    L.exit_ctl_size = (long long)st.st_size;
+    FILE* f = std::fopen(L.exit_ctl, "r");
+    if (!f) return;
+    char key[64], word[64];
+    double v = 0.0;
+    while (std::fscanf(f, "%63s", key) == 1) {
+        if (!std::strcmp(key, "tau")) {
+            if (std::fscanf(f, "%lf", &v) == 1) L.exit_tau = v;
+        } else if (!std::strcmp(key, "measure")) {
+            if (std::fscanf(f, "%63s", word) == 1) {
+                const int margin = !std::strcmp(word, "margin");
+                /* The margin's buffers and op are declare-time (RADIANCE_LOOP_EXIT_MARGIN), so a
+                 * run that did not ask for them there cannot be switched to it: the gate would
+                 * issue a null op. Ignore the line rather than crash the engine. */
+                if (margin && (!L.b_prev || !L.op_snap)) continue;
+                if (margin != L.exit_margin) {
+                    L.exit_margin = margin;
+                    L.exit_last_slot = -1;   /* the pending value is the old measure's */
+                }
+            }
+        }
+    }
+    std::fclose(f);
+}
+
+/* The gate: at the end of pass 0, decide this step (from the previous step's metrics) and leave
+ * this step's own for the next. Returns true when every pass must be skipped. */
+static bool loop_exit_gate(RadCtx* c, const Loop& L, const RadBatch* batch, int64_t T) {
+    if (!L.exit_on || !batch || T <= 0 || T > L.exit_max_tok) return false;
+    loop_exit_ctl_poll(L);
+    const int64_t n_seq = batch->n_seq;
+    const int cur = L.exit_cur_slot;
+    if (cur < 0 || cur >= kLoopExitSlots) return false;   /* the walk's begin did not run */
+    const bool cur_ok = n_seq > 0 && n_seq <= kLoopExitMaxSeqs &&
+                        L.exit_h[cur].step == batch->step &&
+                        rad_event_query(L.exit_ev_id[cur]) == 1;
+    bool skip = false;
+    double max_rel = 0.0;
+    bool any_holed = false;
+
+    /* The cards' memory of a skip, and the drop for a card whose context went backwards (a new
+     * sequence was admitted into it). */
+    if (cur_ok) {
+        for (int64_t i = 0; i < n_seq; ++i) {
+            const int card = L.exit_h[cur].ids[i];
+            if (card < 0 || card >= kLoopExitMaxSeqs) continue;
+            if (L.exit_card_ctx[card] >= 0 && L.exit_h[cur].ctx[i] < L.exit_card_ctx[card])
+                L.exit_holed[card] = 0;
+            L.exit_card_ctx[card] = L.exit_h[cur].ctx[i];
+            if (L.exit_holed[card]) any_holed = true;
+        }
+    }
+    if (L.exit_tau >= 1e8) {
+        skip = true;                                   /* force-all: the skip path's check */
+    } else if (L.exit_tau >= 0.0) {
+        if (any_holed) {
+            /* A live sequence's pass KV has a hole: no pass may run for this step. */
+            skip = true;
+        } else if (!cur_ok && L.exit_sealed) {
+            /* The batch's cards are not on the host yet, and a hole may exist somewhere: a pass
+             * could then read a sealed sequence's never-written pass KV. Skip -- too eager a skip
+             * costs quality, running one costs correctness. Before the first skip no hole can
+             * exist, so an unreadable identity is harmless then (this is the common case). */
+            skip = true;
+        } else if (L.exit_last_slot >= 0 && L.exit_last_step > 0 &&
+                   L.exit_h[L.exit_last_slot].step == L.exit_last_step &&
+                   rad_event_query(L.exit_ev[L.exit_last_slot]) == 1) {
+            const LoopExitSlot& p = L.exit_h[L.exit_last_slot];
+            /* The previous step's rows are this step's sequences only when the batch is the same
+             * one: the same cards, the same shape, and no context that went backwards. */
+            bool same = cur_ok && p.n_seq == L.exit_h[cur].n_seq && p.n_tok == L.exit_h[cur].n_tok &&
+                        p.phase == L.exit_h[cur].phase;
+            for (int64_t i = 0; same && i < p.n_seq; ++i)
+                same = p.ids[i] == L.exit_h[cur].ids[i] &&
+                       L.exit_h[cur].ctx[i] >= p.ctx[i];
+            if (same) {
+                const float* s = L.exit_sums + (size_t)L.exit_last_slot * (size_t)L.exit_max_tok * 2;
+                const double eps = 1e-6;
+                for (int64_t r = 0; r < p.n_tok; ++r) {
+                    const double d = std::sqrt((double)s[r * 2]);
+                    const double a = std::sqrt((double)s[r * 2 + 1]);
+                    const double rel = d / (a + eps);
+                    if (rel > max_rel) max_rel = rel;
+                }
+                if (max_rel < L.exit_tau) skip = true;
+            }
+        }
+    }
+    if (skip) {
+        L.exit_sealed = 1;      /* a hole may exist from here on, wherever it is */
+        if (cur_ok)
+            for (int64_t i = 0; i < n_seq; ++i) {
+                const int card = L.exit_h[cur].ids[i];
+                if (card >= 0 && card < kLoopExitMaxSeqs) L.exit_holed[card] = 1;
+            }
+    }
+    ++L.exit_steps;
+    if (skip) ++L.exit_skips;
+    if (L.exit_log)
+        std::fprintf(L.exit_log, "%lld %lld %lld %.6f %d %d %g\n", (long long)batch->step,
+                     (long long)batch->n_tok, (long long)n_seq, max_rel, any_holed ? 1 : 0,
+                     skip ? 1 : 0, L.exit_tau);
+
+    /* This step's metrics, for the next step's gate: the anchor measure here, the margin measure
+     * at the end of the last pass (loop_exit_leave), which needs pass 0's output kept. */
+    if (L.exit_margin)
+        RAD_ISSUE_N(c, L.op_snap, T, brows(L.b_h, T), RAD_NONE, brows(L.b_prev, T));
+    else
+        loop_exit_leave(c, L, batch, T, L.b_anchor);
+    return skip;
 }
 
 /* ============================== step ============================== */
@@ -1078,6 +1437,7 @@ struct LoopWalk {
     LoopWalk(RadCtx* c_, const RadBatch* b_, const Model& m_)
         : c(c_), batch(b_), m(m_), L(m_.loop), T(b_->n_tok) {
         loop_dump_begin(L, m.g, batch);
+        loop_exit_begin(c, L, batch);      /* the exit gate's identity for this step */
     }
     const Layer& layer() const { return *cur; }
 
@@ -1086,6 +1446,9 @@ struct LoopWalk {
             loop_dump_h(c, L, m.g.rank, T, "p%d_l%d", pass, (int)li);
             if (++i < L.n_core()) return mix();
             if (pass + 1 < L.T) return enter(pass + 1);
+            /* The last pass is behind us: with the margin measure this step's metric is how far it
+             * moved the stream from pass 0's output (see "the exit gate"). */
+            if (L.exit_on && L.exit_margin) loop_exit_leave(c, L, batch, T, L.b_prev);
             pass = 0;                           /* behind the last pass: the coda */
             li = L.core_end - 1;
             return trunk();
@@ -1097,7 +1460,13 @@ struct LoopWalk {
             }
             if (li >= L.core_start && li < L.core_end)
                 loop_dump_h(c, L, m.g.rank, T, "p0_l%d", (int)li);
-            if (li == L.core_end - 1) return enter(1);
+            /* The exit gate reads the previous step's metrics and leaves this step's (see "the
+             * exit gate"). Every pass is skipped when it says so: the coda then reads pass 0's
+             * `h`, which is the stock graph plus the coda's LoRAs. */
+            if (li == L.core_end - 1) {
+                if (loop_exit_gate(c, L, batch, T)) return trunk();
+                return enter(1);
+            }
         }
         return trunk();
     }

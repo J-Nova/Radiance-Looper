@@ -48,6 +48,9 @@ extern "C" void rad_dev_free(void* p, int kind) {
 extern "C" int  rad_stream_create(RadStream* out, int) { if (out) *out = nullptr; return RAD_OK; }
 extern "C" void rad_stream_destroy(RadStream) {}
 extern "C" const char* rad_dev_last_error(void) { return ""; }
+/* The exit gate's completion check (RADIANCE_LOOP_EXIT): the fake stream runs nothing, so a
+ * recorded copy is always complete. arch_fakes.h has the rest of the event pair. */
+extern "C" int  rad_event_query(RadEvent e) { (void)e; return 1; }
 
 #ifdef LOOP_GRAPH_STOCK
 #include LOOP_GRAPH_STOCK_SRC                             /* the Radiance checkout's, by full path */
@@ -371,6 +374,155 @@ TEST(the_looped_step_lints_clean_and_issues_the_adapter_at_one_two_and_four_rank
                 unsetenv("RADIANCE_LOOP_PREFILL");
             }
     CHECK(true);
+}
+
+/* The exit gate (RADIANCE_LOOP_EXIT, docs/LOOP.md): what one step issues under each forcing mode.
+ * RADIANCE_LOOP_EXIT_REL < 0 never exits, so the step must issue exactly the T-pass program (with
+ * the gate's own loop_row_norm once); >= 1e8 always exits, so no pass may issue -- the coda's
+ * LoRAs are all that is left, and the coda reads pass 0's h.
+ *
+ * This case pins the ANCHOR measure's shape (RADIANCE_LOOP_EXIT_MARGIN=0), whose metric reduce runs
+ * at the end of pass 0 whatever the decision. The margin measure, which ships by default and whose
+ * reduce runs only when the passes did, is pinned in the next case. */
+TEST(the_exit_gate_skips_the_passes_only_when_it_says_so) {
+    if (!have_adapter()) SKIP("no adapter (LOOP_TEST_ADAPTER)");
+    Q4 q;
+    const int T = 2;
+    for (int forced : { 0, 1 }) {
+        Env env(kAdapter, T);
+        setenv("RADIANCE_LOOP_EXIT", "1", 1);
+        setenv("RADIANCE_LOOP_EXIT_MARGIN", "0", 1);
+        setenv("RADIANCE_LOOP_EXIT_REL", forced ? "1e9" : "-1", 1);
+        RadBuilder b;
+        iqr_like(&b);
+        RadBuildCtx ctx = q4_ctx(0, 2);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, q.meta(), &ctx), RAD_OK);
+        const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        REQUIRE(m.loop.on);
+        CHECK(m.loop.exit_on);
+        CHECK(m.loop.op_norm != 0);
+        const auto k = kit(b, { 1, 1, 1, 1 }, {});
+        /* The stock kit fills every batch field but seq_ids (the engine always sets it): the gate
+         * tracks one flag a sequence card, so give it one. */
+        k->b.seq_ids = k->sidx.data();
+        const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        const RadCtx& c = *v[0];
+        CHECK_EQ(count_issues(b, c, "loop_row_norm"), (size_t)1);
+        if (forced) {
+            CHECK_EQ(count_issues(b, c, "loop_entry_pre"), (size_t)0);
+            CHECK_EQ(count_issues(b, c, "loop_lora_site"), (size_t)8 * 4);   /* the coda's */
+            CHECK_EQ(count_issues(b, c, "loop_expand"), (size_t)8);          /* its gate_up */
+            CHECK_EQ(count_issues(b, c, "lora_shrink"), (size_t)0);
+            CHECK_EQ(count_issues(b, c, "lora_expand"), (size_t)0);
+        } else {
+            CHECK_EQ(count_issues(b, c, "loop_entry_pre"), (size_t)(T - 1));
+            CHECK_EQ(count_issues(b, c, "loop_lora_site"), want_sites(T));
+            CHECK_EQ(count_issues(b, c, "loop_expand"), want_applies(T));
+            CHECK_EQ(count_issues(b, c, "lora_shrink"), (size_t)(T - 1) * 2);
+            CHECK_EQ(count_issues(b, c, "lora_expand"), (size_t)(T - 1));
+        }
+        unsetenv("RADIANCE_LOOP_EXIT");
+        unsetenv("RADIANCE_LOOP_EXIT_MARGIN");
+        unsetenv("RADIANCE_LOOP_EXIT_REL");
+    }
+}
+
+/* RADIANCE_LOOP_EXIT_CTL: a tau the harness rewrites between steps is picked up without a rebuild
+ * or a boot. The first step forces the skip through the file, the second forces the T-pass program
+ * through the same file, so both directions of the live path are covered. */
+TEST(the_exit_gate_reads_tau_from_a_control_file_between_steps) {
+    if (!have_adapter()) SKIP("no adapter (LOOP_TEST_ADAPTER)");
+    char path[] = "/tmp/loop_exit_ctl_XXXXXX";
+    const int fd = ::mkstemp(path);
+    REQUIRE(fd >= 0);
+    ::close(fd);
+    auto write_ctl = [&](const char* text) {
+        FILE* f = std::fopen(path, "w");
+        REQUIRE(f != nullptr);
+        std::fputs(text, f);
+        std::fclose(f);
+    };
+    Q4 q;
+    const int T = 2;
+    Env env(kAdapter, T);
+    setenv("RADIANCE_LOOP_EXIT", "1", 1);
+    setenv("RADIANCE_LOOP_EXIT_REL", "-1", 1);      /* the environment says never exit ... */
+    setenv("RADIANCE_LOOP_EXIT_CTL", path, 1);
+    write_ctl("tau 1e9\n");                         /* ... the file says always */
+    RadBuilder b;
+    iqr_like(&b);
+    RadBuildCtx ctx = q4_ctx(0, 2);
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, q.meta(), &ctx), RAD_OK);
+    const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+    REQUIRE(m.loop.on);
+    CHECK(m.loop.exit_on);
+    CHECK(!std::strcmp(m.loop.exit_ctl, path));
+    const auto k = kit(b, { 1, 1, 1, 1 }, {});
+    k->b.seq_ids = k->sidx.data();
+    const auto v1 = run_passes(b, qwen4exp_fp8::step, { k.get() }, 0, 2);
+    CHECK_PASSES(b, v1);
+    {
+        const RadCtx& c = *v1[0];
+        CHECK_EQ(count_issues(b, c, "loop_entry_pre"), (size_t)0);       /* the file's tau 1e9 */
+        CHECK_EQ(count_issues(b, c, "loop_lora_site"), (size_t)8 * 4);   /* the coda's alone */
+    }
+    write_ctl("tau -1\n");                          /* the same file, the other direction */
+    const auto v2 = run_passes(b, qwen4exp_fp8::step, { k.get() }, 0, 2);
+    CHECK_PASSES(b, v2);
+    {
+        const RadCtx& c = *v2[0];
+        CHECK_EQ(count_issues(b, c, "loop_entry_pre"), (size_t)(T - 1));
+        CHECK_EQ(count_issues(b, c, "loop_lora_site"), want_sites(T));
+    }
+    unsetenv("RADIANCE_LOOP_EXIT");
+    unsetenv("RADIANCE_LOOP_EXIT_REL");
+    unsetenv("RADIANCE_LOOP_EXIT_CTL");
+    ::unlink(path);
+}
+
+/* The gate's shipped default must be the measured operating point, not an inert one: with only
+ * RADIANCE_LOOP_EXIT=1 the gate has to come up on the MARGIN measure at tau 0.253 (a 20-problem
+ * LiveCodeBench sweep: 26.3 % of steps skipped, 17/20 answers byte-identical to the ungated run,
+ * +7.3 % throughput over its own no-exit control). The anchor measure at the old 0.02 default was
+ * inert on this model -- nothing exited while the gate still unkeys the pass tape, a pure loss --
+ * so this pins the default that is not, and the buffer a later measure switch needs. */
+TEST(the_exit_gate_defaults_to_the_measured_operating_point) {
+    if (!have_adapter()) SKIP("no adapter (LOOP_TEST_ADAPTER)");
+    Q4 q;
+    Env env(kAdapter, 2);
+    setenv("RADIANCE_LOOP_EXIT", "1", 1);
+    RadBuilder b;
+    iqr_like(&b);
+    RadBuildCtx ctx = q4_ctx(0, 2);
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, q.meta(), &ctx), RAD_OK);
+    const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+    REQUIRE(m.loop.on);
+    CHECK(m.loop.exit_on);
+    CHECK_EQ(m.loop.exit_margin, 1);      /* the margin measure, not the anchor's */
+    CHECK(m.loop.exit_tau == 0.253);      /* the measured shipping tau */
+    CHECK(m.loop.b_prev != 0);            /* allocated, so the control file can switch measure */
+    /* RADIANCE_LOOP_EXIT_REL overrides the tau and leaves the measure as the default set it, and
+     * the margin path must actually produce its metric or the default would be inert: a step whose
+     * passes run reduces h against pass 0's output once, at the end of the last pass; a step that
+     * skips the passes never reaches that point, so no reduce is issued at all. */
+    for (int forced : { 0, 1 }) {
+        setenv("RADIANCE_LOOP_EXIT_REL", forced ? "1e9" : "-1", 1);
+        RadBuilder bf;
+        iqr_like(&bf);
+        RadBuildCtx ctxf = q4_ctx(0, 2);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&bf, q.meta(), &ctxf), RAD_OK);
+        const qwen4exp_fp8::Model& mf = qwen4exp_fp8::g_model[0];
+        CHECK(mf.loop.exit_tau == (forced ? 1e9 : -1.0));
+        CHECK_EQ(mf.loop.exit_margin, 1);
+        const auto k = kit(bf, { 1, 1, 1, 1 }, {});
+        k->b.seq_ids = k->sidx.data();
+        const auto v = run_passes(bf, qwen4exp_fp8::step, { k.get() }, 0, 2);
+        CHECK_PASSES(bf, v);
+        CHECK_EQ(count_issues(bf, *v[0], "loop_row_norm"), forced ? (size_t)0 : (size_t)1);
+    }
+    unsetenv("RADIANCE_LOOP_EXIT");
+    unsetenv("RADIANCE_LOOP_EXIT_REL");
 }
 
 /* The looped passes and the coda take the unfused router and the unfused shared gate_up (the

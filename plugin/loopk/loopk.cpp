@@ -12,6 +12,7 @@ namespace {
 #define PS(k)  { (k), RAD_P_STR, RAD_REQUIRED, 0 }
 const RadParamSpec kEntryParams[] = { PI("M"), PI("n"), PI("hc"), PF("eps"), PS("dtype") };
 const RadParamSpec kScaleParams[] = { PI("M"), PI("n"), PS("dtype") };
+const RadParamSpec kNormParams[] = { PI("M"), PI("n") };
 const RadParamSpec kSiteParams[] = { PI("M"), PI("K"), PI("R"), PS("dtype") };
 const RadParamSpec kExpandParams[] = { PI("M"), PI("N"), PI("R"), PS("dtype") };
 #undef PI
@@ -30,6 +31,11 @@ const RadOperandSpec kScaleOperands[] = {
     { "x",     RAD_OPD_IN,  0 },
     { "scale", RAD_OPD_IN,  1 },
     { "y",     RAD_OPD_OUT, 0 },
+};
+const RadOperandSpec kNormOperands[] = {
+    { "h",      RAD_OPD_IN,  0 },
+    { "anchor", RAD_OPD_IN,  0 },
+    { "out",    RAD_OPD_OUT, 0 },
 };
 const RadOperandSpec kSiteOperands[] = {
     { "x",       RAD_OPD_IN,    0 },
@@ -77,6 +83,10 @@ const RadOpSchema kSchemas[LOOPK_N_OPS] = {
       "y[m, n] = y[m, n] * k1[n] + g[n] * sum_j t[m, j] * lora_b[n, j] over [M, N] rows of "
       "`dtype` (bf16 or f32), t [M, R] f32 (R <= 128), lora_b [N, R] bf16, g and k1 [N] f32 and "
       "each 1 where absent; the sum over j in order, f32 arithmetic, one rounding a value." },
+    { "loop_row_norm", kNormParams, 2, kNormOperands, 3,
+      "out[m, 0] = sum_k (h[m, k] - anchor[m, k])^2 and out[m, 1] = sum_k anchor[m, k]^2 over "
+      "[M, n] bf16 rows, f32 arithmetic, the sums in a fixed order (loopk.hip), so the host row "
+      "gives the same bytes. The loop's exit gate reads the pair." },
 };
 
 const RadConstraint kEntryC[] = {
@@ -84,6 +94,9 @@ const RadConstraint kEntryC[] = {
 };
 const RadConstraint kScaleC[] = {
     RAD_CGE("M", 1), RAD_CGE("n", 1), RAD_CIN("dtype", "bf16"),
+};
+const RadConstraint kNormC[] = {
+    RAD_CGE("M", 1), RAD_CGE("n", 1),
 };
 const RadConstraint kSiteC[] = {
     RAD_CGE("M", 1), RAD_CGE("K", 1), RAD_CGE("R", 1), RAD_CLE("R", LOOPK_SITE_MAX_R),
@@ -142,7 +155,7 @@ RadKernelInfo loopk_row(int op, RadLaunchFn launch, const char* name, int domain
     RadKernelInfo r{};
     r.name = name;
     r.op = kSchemas[op].op;
-    r.family = op >= 2 ? "lora" : "norm";
+    r.family = (op == 2 || op == 3) ? "lora" : "norm";
     r.dtypes = "bf16 rows, f32 vectors, f32 arithmetic";
     if (op == 2) {
         r.computes = "a LoRA site in one launch: one block of 1,024 threads a row (or a few, each "
@@ -159,6 +172,12 @@ RadKernelInfo loopk_row(int op, RadLaunchFn launch, const char* name, int domain
         r.dtypes = "f32 t, g and k1; bf16 B; bf16 or f32 y";
         r.constraints = kExpandC;
         r.n_constraints = (int)(sizeof kExpandC / sizeof kExpandC[0]);
+    } else if (op == 4) {
+        r.computes = "the two per-row sums of squares the loop's exit gate reads: sum (h - anchor)^2 "
+                     "and sum anchor^2, one block a row, the sums in a fixed order";
+        r.shape = "any M and n";
+        r.constraints = kNormC;
+        r.n_constraints = (int)(sizeof kNormC / sizeof kNormC[0]);
     } else if (op == 0) {
         r.computes = "the workspace entry's two grouped RMS norms, their gain-free bf16 rows and "
                      "the RMS-matched state mix: one block a row, the sums of squares in a fixed "
@@ -224,6 +243,27 @@ int loopk_scale_args(const RadArgs* a, LoopkScaleCall* out) {
     c.scale = S ? (const float*)S->data : nullptr;
     c.y = (uint16_t*)Y->data;
     c.M = ry; c.n = n;
+    *out = c;
+    return RAD_OK;
+}
+
+int loopk_norm_args(const RadArgs* a, LoopkNormCall* out) {
+    if (!a || !out || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *H = rad_arg_in(a, 0), *A = rad_arg_in(a, 1), *O = rad_arg_in(a, 2);
+    if (!H || !A || !O) return RAD_E_INVAL;
+    const int64_t n = rad_args_geti_or(a, "n", 0);
+    if (n <= 0) return RAD_E_SHAPE;
+    LoopkNormCall c{};
+    int64_t rh = 0, ra = 0, ro = 0;
+    if (!rows_of(H, RAD_BF16, n, &rh, &c.h_ld) || !rows_of(A, RAD_BF16, n, &ra, &c.a_ld) ||
+        !rows_of(O, RAD_F32, 2, &ro, &c.o_ld))
+        return RAD_E_SHAPE;
+    /* The step's rows are h's view; anchor and out must cover them. */
+    if (rh <= 0 || ra < rh || ro < rh || rh > 0x7fffffff) return RAD_E_SHAPE;
+    c.h = (const uint16_t*)H->data;
+    c.anchor = (const uint16_t*)A->data;
+    c.out = (float*)O->data;
+    c.M = rh; c.n = n;
     *out = c;
     return RAD_OK;
 }
@@ -371,11 +411,13 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
         loopk_row(1, loopk_dev_scale_cols, "loopk_scale_cols",     RAD_DOMAIN_DEVICE),
         loopk_row(2, loopk_dev_lora_site,  "loopk_lora_site",      RAD_DOMAIN_DEVICE),
         loopk_row(3, loopk_dev_expand,     "loopk_expand",         RAD_DOMAIN_DEVICE),
+        loopk_row(4, loopk_dev_row_norm,   "loopk_row_norm",       RAD_DOMAIN_DEVICE),
 #endif
         loopk_row(0, loopk_ref_entry_pre,  "ref_loopk_entry_pre",  RAD_DOMAIN_HOST),
         loopk_row(1, loopk_ref_scale_cols, "ref_loopk_scale_cols", RAD_DOMAIN_HOST),
         loopk_row(2, loopk_ref_lora_site,  "ref_loopk_lora_site",  RAD_DOMAIN_HOST),
         loopk_row(3, loopk_ref_expand,     "ref_loopk_expand",     RAD_DOMAIN_HOST),
+        loopk_row(4, loopk_ref_row_norm,   "ref_loopk_row_norm",   RAD_DOMAIN_HOST),
     };
     return i >= 0 && i < LOOPK_N_DEV + LOOPK_N_OPS ? &rows[i] : nullptr;
 }
