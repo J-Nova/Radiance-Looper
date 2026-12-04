@@ -213,6 +213,7 @@ const RadKernelInfo *k_entry = nullptr, *k_scale = nullptr, *k_entry_ref = nullp
 const RadKernelInfo *k_shrink = nullptr, *k_expand = nullptr, *k_shrink_s = nullptr, *k_expand_s = nullptr;
 const RadKernelInfo *k_expand_mm = nullptr;     /* timed only */
 const RadKernelInfo *k_site = nullptr, *k_apply = nullptr, *k_site_ref = nullptr, *k_apply_ref = nullptr;
+const RadKernelInfo *k_norm = nullptr, *k_norm_ref = nullptr;   /* the exit gate's per-row sums */
 /* The cases below run twice: over libr4d's shrink / expand pair (a wide step's form) and, with
  * this set, over loopk's one-launch forms (a decode step's). */
 bool g_fused = false;
@@ -363,6 +364,38 @@ void test_kernels() {
         bound("loop_scale_cols device == host", (double)ds, 0);
         bound("loop_scale_cols copy", (double)dcp, 0);
     }
+}
+
+/* loop_row_norm: the exit gate's two per-row sums, the device row against the host row byte for
+ * byte. The gate compares these f32 values against a tau, so a last-bit difference between the two
+ * rows would move a decision and the rows must agree exactly. n = 10240 is the served wide stream's
+ * width; 2559 is odd, where the 256 strided partials leave a ragged tail. */
+void test_norm_kernel() {
+    printf("== loopk loop_row_norm: device row vs host row\n");
+    for (int64_t n : { (int64_t)10240, (int64_t)2559 })
+        for (int64_t M : { (int64_t)1, (int64_t)5, (int64_t)64, (int64_t)300 }) {
+            std::vector<uint16_t> h((size_t)(M * n)), a((size_t)(M * n));
+            for (int64_t r = 0; r < M; ++r)
+                for (int64_t k = 0; k < n; ++k) {
+                    h[(size_t)(r * n + k)] = rad_f32_to_bf16(rnd_normal(0.75f));
+                    a[(size_t)(r * n + k)] = rad_f32_to_bf16(rnd_normal(0.5f));
+                }
+            Dev dh, da, dout;
+            dh.up(h); da.up(a); dout.alloc(M * 2 * 4);
+            dout.zero();
+            const std::vector<RadParam> np = { RAD_INT("M", M), RAD_INT("n", n) };
+            launch(k_norm, { mat(dh.p, RAD_BF16, M, n), mat(da.p, RAD_BF16, M, n),
+                             mat(dout.p, RAD_F32, M, 2) }, np);
+            const std::vector<float> got = dout.down<float>();
+            std::vector<float> want((size_t)(M * 2), 0.0f);
+            launch(k_norm_ref, { mat(h.data(), RAD_BF16, M, n), mat(a.data(), RAD_BF16, M, n),
+                                 mat(want.data(), RAD_F32, M, 2) }, np);
+            size_t diff = 0;
+            for (size_t i = 0; i < want.size(); ++i) diff += got[i] != want[i];
+            printf("  M %-4lld n %-6lld loop_row_norm: %zu differing of %lld\n",
+                   (long long)M, (long long)n, diff, (long long)(M * 2));
+            bound("loop_row_norm device == host", (double)diff, 0);
+        }
 }
 
 /* loopk's one-launch site and expand: the device rows against the host rows, byte for byte, over
@@ -1092,15 +1125,7 @@ int main(int argc, char** argv) {
         printf("SKIP: no card\n");
         return 77;
     }
-    if (access(adapter.c_str(), R_OK) != 0 || access((c.gold + "/manifest.json").c_str(), R_OK) != 0) {
-        printf("SKIP: no adapter at %s or no goldens at %s\n", adapter.c_str(), c.gold.c_str());
-        return 77;
-    }
-    std::string e;
-    c.ad = loopq::Adapter::open(adapter, &e);
-    if (!c.ad) { printf("adapter: %s\n", e.c_str()); return 1; }
-    printf("card: %s (%s); adapter: %zu tensors; goldens: %s\n", dp.name, dp.arch, c.ad->n_tensors(),
-           c.gold.c_str());
+    printf("card: %s (%s)\n", dp.name, dp.arch);
 
     Plugin loopk, r4d;
     const char* pl = std::getenv("LOOPK_LIB_OVERRIDE");
@@ -1113,13 +1138,15 @@ int main(int argc, char** argv) {
     k_apply = loopk.row("loopk_expand");
     k_site_ref = loopk.row("ref_loopk_lora_site");
     k_apply_ref = loopk.row("ref_loopk_expand");
+    k_norm = loopk.row("loopk_row_norm");
+    k_norm_ref = loopk.row("ref_loopk_row_norm");
     k_shrink = r4d.row("lora_shrink_wmma");
     k_expand = r4d.row("lora_expand_tiled");
     k_shrink_s = r4d.row("lora_shrink_scalar");
     k_expand_s = r4d.row("lora_expand_scalar");
     k_expand_mm = r4d.row("lora_expand_mm_wmma");
     if (!k_entry || !k_scale || !k_entry_ref || !k_scale_ref || !k_shrink || !k_expand || !k_shrink_s ||
-        !k_expand_s || !k_site || !k_apply || !k_site_ref || !k_apply_ref) {
+        !k_expand_s || !k_site || !k_apply || !k_site_ref || !k_apply_ref || !k_norm || !k_norm_ref) {
         printf("a kernel row is missing\n");
         return 1;
     }
@@ -1132,10 +1159,30 @@ int main(int argc, char** argv) {
         g_chain = chain;
         if (chain) printf("==== loopk's device rows in their chained forms (chain = 1)\n");
         test_kernels();
+        test_norm_kernel();
         test_site_kernels();
     }
     g_chain = false;        /* a wide step's launches are never chained (loopk.hip, want_chain) */
     test_wide_forms();
+    rad_stream_sync(g_s);
+
+    /* The folds compare against the Python reference's goldens (docs/LOOP.md: loop_ref.py, which is
+     * not in this repository yet), so a machine with a card but no reference runs the kernel rows
+     * above and skips the folds. A bound that failed still fails -- only the folds' absence skips. */
+    if (access(adapter.c_str(), R_OK) != 0 || access((c.gold + "/manifest.json").c_str(), R_OK) != 0) {
+        printf("SKIP: the fold tests need an adapter at %s and goldens at %s; the kernel rows ran\n",
+               adapter.c_str(), c.gold.c_str());
+        printf("%d bound(s) checked, %d failed\n", g_checks, g_fail);
+        g_slot0.release();
+        g_ones.release();
+        g_delta.clear();
+        fflush(stdout);
+        return g_fail ? 1 : 77;
+    }
+    std::string e;
+    c.ad = loopq::Adapter::open(adapter, &e);
+    if (!c.ad) { printf("adapter: %s\n", e.c_str()); return 1; }
+    printf("adapter: %zu tensors; goldens: %s\n", c.ad->n_tensors(), c.gold.c_str());
 
     c.D = c.ad->wide();
     c.eh = loopq::entry_static(*c.ad);
